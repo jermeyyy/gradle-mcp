@@ -1,16 +1,12 @@
 """MCP Server for running Gradle tasks."""
 
-import asyncio
 import os
-import sys
 from pathlib import Path
-from typing import Optional
 
-from fastmcp import FastMCP, Context
+from fastmcp import Context, FastMCP
 from pydantic import BaseModel
 
-from gradle_mcp.gradle import GradleWrapper, GradleTask, GradleProject
-
+from gradle_mcp.gradle import GradleWrapper
 
 # Initialize FastMCP server
 mcp = FastMCP("gradle-mcp", "Gradle Model Context Protocol Server")
@@ -18,26 +14,29 @@ mcp = FastMCP("gradle-mcp", "Gradle Model Context Protocol Server")
 
 class TaskResult(BaseModel):
     """Result of running a Gradle task."""
+
     success: bool
-    error: Optional[str] = None
+    error: str | None = None
 
 
 class ProjectInfo(BaseModel):
     """Information about a Gradle project."""
+
     name: str
     path: str
-    description: Optional[str] = None
+    description: str | None = None
 
 
 class TaskInfo(BaseModel):
     """Information about a Gradle task."""
+
     name: str
     project: str
-    description: Optional[str] = None
-    group: Optional[str] = None
+    description: str | None = None
+    group: str | None = None
 
 
-def _get_gradle_wrapper(ctx: Optional[Context] = None) -> GradleWrapper:
+def _get_gradle_wrapper(ctx: Context | None = None) -> GradleWrapper:
     """Get a GradleWrapper instance, optionally using context to determine project root.
 
     Respects the following environment variables:
@@ -55,9 +54,9 @@ def _get_gradle_wrapper(ctx: Optional[Context] = None) -> GradleWrapper:
     """
     project_root = os.getenv("GRADLE_PROJECT_ROOT") or os.getcwd()
     wrapper_path = os.getenv("GRADLE_WRAPPER")
-    
+
     gradle = GradleWrapper(project_root)
-    
+
     # If a custom wrapper path is specified, override the auto-detected one
     if wrapper_path:
         wrapper_path_obj = Path(wrapper_path)
@@ -67,7 +66,7 @@ def _get_gradle_wrapper(ctx: Optional[Context] = None) -> GradleWrapper:
                 "Please verify GRADLE_WRAPPER environment variable."
             )
         gradle.wrapper_script = wrapper_path_obj
-    
+
     return gradle
 
 
@@ -92,15 +91,17 @@ async def list_projects(ctx: Context) -> list[ProjectInfo]:
             for p in projects
         ]
     except Exception as e:
-        raise ValueError(f"Failed to list projects: {str(e)}")
+        raise ValueError(f"Failed to list projects: {str(e)}") from e
 
 
 @mcp.tool()
-async def list_project_tasks(project: Optional[str] = None, ctx: Context = None) -> list[TaskInfo]:
+async def list_project_tasks(
+    project: str | None = None, ctx: Context | None = None
+) -> list[TaskInfo]:
     """List all tasks available in a Gradle project.
 
     Args:
-        project: Project path (e.g., ':app' or 'lib:module'). 
+        project: Project path (e.g., ':app' or 'lib:module').
                 Use None, empty string, or ':' for root project.
         ctx: MCP Context.
 
@@ -108,12 +109,14 @@ async def list_project_tasks(project: Optional[str] = None, ctx: Context = None)
         List of available tasks in the project.
     """
     try:
-        await ctx.info(f"Listing tasks for project: {project or 'root'}")
+        if ctx:
+            await ctx.info(f"Listing tasks for project: {project or 'root'}")
         gradle = _get_gradle_wrapper(ctx)
         # Normalize root project: None, empty, or ":" all mean root
         project_arg = project if project and project != "" else ":"
         tasks = gradle.list_tasks(project_arg)
-        await ctx.info(f"Found {len(tasks)} tasks for project {project_arg}")
+        if ctx:
+            await ctx.info(f"Found {len(tasks)} tasks for project {project_arg}")
         return [
             TaskInfo(
                 name=t.name,
@@ -124,63 +127,66 @@ async def list_project_tasks(project: Optional[str] = None, ctx: Context = None)
             for t in tasks
         ]
     except Exception as e:
-        raise ValueError(f"Failed to list tasks: {str(e)}")
+        raise ValueError(f"Failed to list tasks: {str(e)}") from e
 
 
 @mcp.tool()
 async def run_task(
-    task: str,
-    args: Optional[list[str]] = None,
-    ctx: Context = None,
+    task: str | list[str],
+    args: list[str] | None = None,
+    ctx: Context | None = None,
 ) -> TaskResult:
-    """Run a Gradle task.
+    """Run one or more Gradle tasks.
 
-    This tool cannot run cleaning tasks (clean, cleanBuild, etc.).
-    Use the `clean` tool for cleaning tasks instead.
+    Cannot run cleaning tasks (use `clean` tool instead).
 
     Args:
-        task: Task name to run. Can be simple (e.g., 'build', 'test') for root project
-              or qualified with project path (e.g., ':app:build', ':core:test').
-        args: Additional arguments to pass to Gradle. Only safe arguments from an allow-list
-              are permitted. Dangerous arguments like --init-script, -I, --project-prop, -P,
-              -D, -b, -c, -g, -p, etc. are blocked to prevent command injection attacks.
-              Safe examples: ['-x', 'test'], ['--info'], ['--parallel', '--max-workers=4'].
+        task: Task(s) to run. Single task, space-separated tasks, or list of tasks.
+              Examples: 'build', ':app:build :core:build', [':core:build', ':app:assemble'].
+        args: Optional Gradle arguments (e.g., ['--info', '-x', 'test']).
 
     Returns:
         TaskResult with success status and error message if failed.
-
-    Raises:
-        ValueError: If the task is a cleaning task or if dangerous arguments are provided.
     """
     try:
-        await ctx.info(f"Running task: {task}" + (f" with args: {args}" if args else ""))
-        
-        gradle = _get_gradle_wrapper(ctx)
-        
-        # run_task now handles progress reporting internally by parsing Gradle output
-        result = await gradle.run_task(task, args, ctx)
-        
-        # Log Gradle output
-        if result.get("stdout"):
-            await ctx.debug(f"Gradle stdout:\n{result['stdout']}")
-        if result.get("stderr"):
-            await ctx.debug(f"Gradle stderr:\n{result['stderr']}")
-        
-        if result["success"]:
-            await ctx.info(f"Task {task} completed successfully")
+        # Normalize to list - handle space-separated string or list
+        if isinstance(task, str):
+            tasks = task.split()
         else:
-            await ctx.error(f"Task {task} failed", extra={"error": result.get('error')})
-        
+            tasks = task
+        task_str = ", ".join(tasks)
+
+        if ctx:
+            await ctx.info(f"Running task(s): {task_str}" + (f" with args: {args}" if args else ""))
+
+        gradle = _get_gradle_wrapper(ctx)
+
+        # run_task handles multiple tasks and progress reporting
+        result = await gradle.run_task(tasks, args, ctx)
+
+        # Log Gradle output
+        if ctx:
+            if result.get("stdout"):
+                await ctx.debug(f"Gradle stdout:\n{result['stdout']}")
+            if result.get("stderr"):
+                await ctx.debug(f"Gradle stderr:\n{result['stderr']}")
+
+            if result["success"]:
+                await ctx.info(f"Task(s) {task_str} completed successfully")
+            else:
+                await ctx.error(f"Task(s) {task_str} failed", extra={"error": result.get("error")})
+
         return TaskResult(
             success=result["success"],
             error=result.get("error"),
         )
     except ValueError as e:
         # Task is a cleaning task
-        raise ValueError(str(e))
+        raise ValueError(str(e)) from e
     except Exception as e:
         # Report error progress
-        await ctx.report_progress(progress=100, total=100)
+        if ctx:
+            await ctx.report_progress(progress=100, total=100)
         return TaskResult(
             success=False,
             error=str(e),
@@ -189,39 +195,44 @@ async def run_task(
 
 @mcp.tool()
 async def clean(
-    project: Optional[str] = None,
-    ctx: Context = None,
+    project: str | None = None,
+    ctx: Context | None = None,
 ) -> TaskResult:
     """Clean build artifacts for a Gradle project.
 
     This is the only tool that should be used for cleaning tasks.
 
     Args:
-        project: Project path (e.g., ':app'). 
+        project: Project path (e.g., ':app').
                 Use None, empty string, or ':' for root project.
 
     Returns:
         TaskResult with success status and error message if failed.
     """
     try:
-        await ctx.info(f"Cleaning project: {project or 'root'}")
-        
+        if ctx:
+            await ctx.info(f"Cleaning project: {project or 'root'}")
+
         gradle = _get_gradle_wrapper(ctx)
-        
+
         # clean now handles progress reporting internally by parsing Gradle output
         result = await gradle.clean(project, ctx)
-        
+
         # Log Gradle output
-        if result.get("stdout"):
-            await ctx.debug(f"Gradle stdout:\n{result['stdout']}")
-        if result.get("stderr"):
-            await ctx.debug(f"Gradle stderr:\n{result['stderr']}")
-        
-        if result["success"]:
-            await ctx.info(f"Clean completed successfully for project {project or 'root'}")
-        else:
-            await ctx.error(f"Clean failed for project {project or 'root'}", extra={"error": result.get('error')})
-        
+        if ctx:
+            if result.get("stdout"):
+                await ctx.debug(f"Gradle stdout:\n{result['stdout']}")
+            if result.get("stderr"):
+                await ctx.debug(f"Gradle stderr:\n{result['stderr']}")
+
+            if result["success"]:
+                await ctx.info(f"Clean completed successfully for project {project or 'root'}")
+            else:
+                await ctx.error(
+                    f"Clean failed for project {project or 'root'}",
+                    extra={"error": result.get("error")},
+                )
+
         return TaskResult(
             success=result["success"],
             error=result.get("error"),
