@@ -21,7 +21,7 @@ logger.setLevel(logging.DEBUG)
 if not logger.handlers:
     handler = logging.StreamHandler(sys.stderr)
     handler.setLevel(logging.DEBUG)
-    formatter = logging.Formatter("%(asctime)s [GRADLE] %(message)s", datefmt="%H:%M:%S")
+    formatter = logging.Formatter("%(message)s")
     handler.setFormatter(formatter)
     logger.addHandler(handler)
 
@@ -503,10 +503,10 @@ class GradleWrapper:
                             is_stderr = stream == process.stderr
                             if is_stderr:
                                 stderr_lines.append(line)
-                                logger.debug(f"ERR: {line.rstrip()}")
+                                logger.debug(line.rstrip())
                             else:
                                 stdout_lines.append(line)
-                                logger.debug(f"OUT: {line.rstrip()}")
+                                logger.debug(line.rstrip())
 
                                 # Parse progress
                                 if ctx and "%" in line:
@@ -525,7 +525,7 @@ class GradleWrapper:
                     stdout_lines.append(remaining_out)
                     for line in remaining_out.split("\n"):
                         if line.strip():
-                            logger.debug(f"OUT: {line.rstrip()}")
+                            logger.debug(line.rstrip())
 
             if process.stderr:
                 remaining_err = process.stderr.read()
@@ -533,7 +533,7 @@ class GradleWrapper:
                     stderr_lines.append(remaining_err)
                     for line in remaining_err.split("\n"):
                         if line.strip():
-                            logger.debug(f"ERR: {line.rstrip()}")
+                            logger.debug(line.rstrip())
 
             stdout = "".join(stdout_lines)
             stderr = "".join(stderr_lines)
@@ -600,10 +600,10 @@ class GradleWrapper:
                             is_stderr = stream == process.stderr
                             if is_stderr:
                                 stderr_lines.append(line)
-                                logger.debug(f"ERR: {line.rstrip()}")
+                                logger.error(line.rstrip())
                             else:
                                 stdout_lines.append(line)
-                                logger.debug(f"OUT: {line.rstrip()}")
+                                logger.debug(line.rstrip())
 
                                 # Parse progress
                                 if ctx and "%" in line:
@@ -622,7 +622,7 @@ class GradleWrapper:
                     stdout_lines.append(remaining_out)
                     for line in remaining_out.split("\n"):
                         if line.strip():
-                            logger.debug(f"OUT: {line.rstrip()}")
+                            logger.debug(line.rstrip())
 
             if process.stderr:
                 remaining_err = process.stderr.read()
@@ -630,7 +630,7 @@ class GradleWrapper:
                     stderr_lines.append(remaining_err)
                     for line in remaining_err.split("\n"):
                         if line.strip():
-                            logger.debug(f"ERR: {line.rstrip()}")
+                            logger.error(line.rstrip())
 
             stdout = "".join(stdout_lines)
             stderr = "".join(stderr_lines)

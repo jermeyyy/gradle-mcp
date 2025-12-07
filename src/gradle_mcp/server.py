@@ -8,8 +8,24 @@ from pydantic import BaseModel
 
 from gradle_mcp.gradle import GradleWrapper
 
+# MCP Server instructions for AI agents
+MCP_INSTRUCTIONS = """
+# *gradle-mcp*
+
+This MCP server provides tools to interact with Gradle projects without using command-line operations.
+Use these tools instead of running `./gradlew` or `gradle` commands directly in the terminal.
+
+## Usage Guidelines
+- use `list_projects` to explore available projects
+- use `list_project_tasks` to see tasks before running them
+- Use `run_task` for building, testing, assembling, etc.
+- Always use `clean` tool for cleaning operations, never `run_task` with clean tasks
+- Use qualified task names (e.g., ':app:build') when targeting specific subprojects
+- Pass '--info' or '--debug' in args for verbose output when troubleshooting
+"""
+
 # Initialize FastMCP server
-mcp = FastMCP("gradle-mcp", "Gradle Model Context Protocol Server")
+mcp = FastMCP(name="gradle-mcp", instructions=MCP_INSTRUCTIONS)
 
 
 class TaskResult(BaseModel):
@@ -103,7 +119,6 @@ async def list_project_tasks(
     Args:
         project: Project path (e.g., ':app' or 'lib:module').
                 Use None, empty string, or ':' for root project.
-        ctx: MCP Context.
 
     Returns:
         List of available tasks in the project.
@@ -137,8 +152,6 @@ async def run_task(
     ctx: Context | None = None,
 ) -> TaskResult:
     """Run one or more Gradle tasks.
-
-    Cannot run cleaning tasks (use `clean` tool instead).
 
     Args:
         task: Task(s) to run. Single task, space-separated tasks, or list of tasks.
@@ -199,8 +212,6 @@ async def clean(
     ctx: Context | None = None,
 ) -> TaskResult:
     """Clean build artifacts for a Gradle project.
-
-    This is the only tool that should be used for cleaning tasks.
 
     Args:
         project: Project path (e.g., ':app').
