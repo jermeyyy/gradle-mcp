@@ -52,6 +52,24 @@ class TaskInfo(BaseModel):
     group: str | None = None
 
 
+class TaskWithDescriptionInfo(BaseModel):
+    """Task with its description."""
+
+    name: str
+    description: str
+
+
+class GroupedTasksInfo(BaseModel):
+    """Tasks grouped by their group name.
+
+    When include_descriptions is True, tasks contains TaskWithDescriptionInfo objects.
+    When include_descriptions is False, tasks contains task name strings.
+    """
+
+    group: str
+    tasks: list[TaskWithDescriptionInfo] | list[str]
+
+
 def _get_gradle_wrapper(ctx: Context | None = None) -> GradleWrapper:
     """Get a GradleWrapper instance, optionally using context to determine project root.
 
@@ -112,16 +130,28 @@ async def list_projects(ctx: Context) -> list[ProjectInfo]:
 
 @mcp.tool()
 async def list_project_tasks(
-    project: str | None = None, ctx: Context | None = None
-) -> list[TaskInfo]:
+    project: str | None = None,
+    include_descriptions: bool = False,
+    group: str | None = None,
+    ctx: Context | None = None,
+) -> list[GroupedTasksInfo]:
     """List all tasks available in a Gradle project.
+
+    Returns a nested structure grouped by task group. This is more compact
+    than a flat list and avoids repeating project/group information for each task.
 
     Args:
         project: Project path (e.g., ':app' or 'lib:module').
                 Use None, empty string, or ':' for root project.
+        include_descriptions: If True, include task descriptions in the response.
+                             If False, return only task names for a more compact response.
+        group: Optional group name to filter tasks (e.g., 'Build', 'Verification').
+               Case-insensitive. If not provided, all groups are returned.
 
     Returns:
-        List of available tasks in the project.
+        List of grouped tasks. Each group contains a group name and list of tasks.
+        If include_descriptions is True, tasks include name and description.
+        If include_descriptions is False, tasks are just name strings.
     """
     try:
         if ctx:
@@ -129,18 +159,30 @@ async def list_project_tasks(
         gradle = _get_gradle_wrapper(ctx)
         # Normalize root project: None, empty, or ":" all mean root
         project_arg = project if project and project != "" else ":"
-        tasks = gradle.list_tasks(project_arg)
+        grouped_tasks = gradle.list_tasks(project_arg, include_descriptions, group)
         if ctx:
-            await ctx.info(f"Found {len(tasks)} tasks for project {project_arg}")
-        return [
-            TaskInfo(
-                name=t.name,
-                project=t.project,
-                description=t.description,
-                group=t.group,
+            total_tasks = sum(len(g.tasks) for g in grouped_tasks)
+            group_info = f" (filtered by group '{group}')" if group else ""
+            await ctx.info(
+                f"Found {total_tasks} tasks in {len(grouped_tasks)} groups for project {project_arg}{group_info}"
             )
-            for t in tasks
-        ]
+
+        # Convert to response model
+        result = []
+        for group in grouped_tasks:
+            if include_descriptions:
+                # Tasks are TaskWithDescription objects
+                tasks = [
+                    TaskWithDescriptionInfo(name=t.name, description=t.description)
+                    for t in group.tasks
+                ]
+            else:
+                # Tasks are already strings
+                tasks = group.tasks
+
+            result.append(GroupedTasksInfo(group=group.group, tasks=tasks))
+
+        return result
     except Exception as e:
         raise ValueError(f"Failed to list tasks: {str(e)}") from e
 

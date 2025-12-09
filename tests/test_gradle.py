@@ -79,3 +79,40 @@ class TestGradleWrapperEnvConfig:
         wrapper.wrapper_script = custom_path
         
         assert wrapper.wrapper_script == custom_path
+
+    def test_validate_gradle_args_rejects_tests_for_non_test_task(self):
+        """_validate_gradle_args should reject --tests when not running a test task."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        # args with --tests should be rejected if tasks do not include a test task
+        with pytest.raises(ValueError):
+            wrapper._validate_gradle_args(["--tests", "com.example.MyTest"], tasks=["build"])
+
+    def test_validate_gradle_args_allows_tests_for_test_task(self):
+        """_validate_gradle_args should allow --tests when running a test task."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        # Should not raise for test tasks
+        wrapper._validate_gradle_args(["--tests", "com.example.MyTest"], tasks=[":module:test"])
+
+    def test_validate_gradle_args_allows_tests_with_equals_syntax(self):
+        """--tests=... syntax should also be allowed for test tasks."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        wrapper._validate_gradle_args(["--tests=com.example.MyTest"], tasks=["test"])
+
+    def test_validate_gradle_args_allows_multiple_tests_flags(self):
+        """Multiple --tests occurrences should be allowed for test tasks."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        # Two separate --tests flags should both be accepted
+        wrapper._validate_gradle_args([
+            "--tests",
+            "com.example.FirstTest",
+            "--tests",
+            "com.example.SecondTest",
+        ], tasks=["test"])
+
+    def test_validate_gradle_args_allows_tests_with_comma_list(self):
+        """--tests with a comma-separated list should be allowed for test tasks."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        # A single --tests with comma-separated patterns
+        wrapper._validate_gradle_args([
+            "--tests=com.example.FirstTest,com.example.SecondTest"
+        ], tasks=[":module:test"])

@@ -45,6 +45,26 @@ class GradleTask:
     group: str | None = None
 
 
+@dataclass
+class TaskWithDescription:
+    """Represents a task with its description."""
+
+    name: str
+    description: str
+
+
+@dataclass
+class GroupedTasks:
+    """Represents tasks grouped by their group name.
+
+    When include_descriptions is True, tasks is a list of TaskWithDescription.
+    When include_descriptions is False, tasks is a list of task names (strings).
+    """
+
+    group: str
+    tasks: list[TaskWithDescription] | list[str]
+
+
 class GradleWrapper:
     """Interface for executing Gradle commands using the Gradle wrapper."""
 
@@ -162,7 +182,7 @@ class GradleWrapper:
                 return True
         return False
 
-    def _validate_gradle_args(self, args: list[str]) -> None:
+    def _validate_gradle_args(self, args: list[str], tasks: list[str] | None = None) -> None:
         """Validate that all provided Gradle arguments are safe.
 
         This method prevents command injection by ensuring that only safe,
@@ -215,6 +235,30 @@ class GradleWrapper:
             if base_arg in self.SAFE_GRADLE_ARGS:
                 i += 1
                 continue
+
+            # Special-case: allow --tests (and --tests=...) only when running test tasks
+            if base_arg == "--tests":
+                # Allow only if the requested tasks include at least one test task
+                if tasks:
+                    def _contains_test_task(task_name: str) -> bool:
+                        # consider ":module:test" or "test" as test tasks
+                        parts = task_name.split(":")
+                        return "test" in parts
+
+                    if any(_contains_test_task(t) for t in tasks):
+                        # If --tests is provided without '=' the next arg is its value
+                        if arg == "--tests":
+                            i += 1
+                            if i < len(args) and args[i].startswith("-"):
+                                i -= 1
+                        i += 1
+                        continue
+
+                # Not a test task -> reject
+                raise ValueError(
+                    f"Argument '{arg}' is not in the allow-list of safe Gradle arguments. "
+                    f"Allowed arguments are: {', '.join(sorted(self.SAFE_GRADLE_ARGS))}"
+                )
 
             # Unknown argument - reject it for safety
             raise ValueError(
@@ -355,14 +399,29 @@ class GradleWrapper:
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to list projects: {e.stderr}") from e
 
-    def list_tasks(self, project: str = ":") -> list[GradleTask]:
+    def list_tasks(
+        self,
+        project: str = ":",
+        include_descriptions: bool = True,
+        group: str | None = None,
+    ) -> list[GroupedTasks]:
         """List all available tasks for a specific Gradle project.
+
+        Returns a nested structure grouped by task group. When include_descriptions
+        is True, each task includes its description. When False, only task names
+        are returned for a more compact response.
 
         Args:
             project: Project name (e.g., ':app'). Use ':' or empty string for root project.
+            include_descriptions: If True, include task descriptions. If False, return
+                                  only task names for a more compact response.
+            group: Optional group name to filter tasks. If provided, only tasks from
+                   this group will be returned. Case-insensitive matching.
 
         Returns:
-            List of GradleTask objects.
+            List of GroupedTasks objects, each containing a group name and its tasks.
+            Tasks are either TaskWithDescription objects (if include_descriptions=True)
+            or plain task name strings (if include_descriptions=False).
 
         Raises:
             subprocess.CalledProcessError: If Gradle command fails.
@@ -380,9 +439,10 @@ class GradleWrapper:
                 check=True,
             )
 
-            tasks = []
+            # Use dict to group tasks by group name, preserving order
+            groups: dict[str, list[TaskWithDescription] | list[str]] = {}
             in_task_section = False
-            current_group = None
+            current_group: str | None = None
 
             for line in result.stdout.split("\n"):
                 line_stripped = line.strip()
@@ -395,6 +455,8 @@ class GradleWrapper:
                 if line_stripped.endswith(" tasks") and line_stripped[0].isupper():
                     in_task_section = True
                     current_group = line_stripped.replace(" tasks", "").strip()
+                    if current_group not in groups:
+                        groups[current_group] = []
                     continue
 
                 # Skip separators and rules
@@ -406,34 +468,38 @@ class GradleWrapper:
                     break
 
                 # Parse task lines when in a task section
-                if in_task_section:
+                if in_task_section and current_group is not None:
                     # Task lines format: "taskName - description"
                     task_match = re.match(r"^(\w+)\s+-\s+(.+)$", line_stripped)
                     if task_match:
                         task_name = task_match.group(1)
                         description = task_match.group(2)
 
-                        tasks.append(
-                            GradleTask(
-                                name=task_name,
-                                project=project,
-                                description=description,
-                                group=current_group,
+                        if include_descriptions:
+                            groups[current_group].append(
+                                TaskWithDescription(name=task_name, description=description)
                             )
-                        )
+                        else:
+                            groups[current_group].append(task_name)
                     # Also handle tasks without description
                     elif re.match(r"^(\w+)$", line_stripped):
                         task_name = line_stripped
-                        tasks.append(
-                            GradleTask(
-                                name=task_name,
-                                project=project,
-                                description="",
-                                group=current_group,
+                        if include_descriptions:
+                            groups[current_group].append(
+                                TaskWithDescription(name=task_name, description="")
                             )
-                        )
+                        else:
+                            groups[current_group].append(task_name)
 
-            return tasks
+            # Convert to list of GroupedTasks, optionally filtering by group name
+            result = []
+            for group_name, task_list in groups.items():
+                # Filter by group if specified (case-insensitive)
+                if group is not None and group_name.lower() != group.lower():
+                    continue
+                result.append(GroupedTasks(group=group_name, tasks=task_list))
+
+            return result
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to list tasks for project {project}: {e.stderr}") from e
 
@@ -466,7 +532,7 @@ class GradleWrapper:
 
         # Validate arguments to prevent command injection
         if args:
-            self._validate_gradle_args(args)
+            self._validate_gradle_args(args, task_list)
 
         # Build command with all tasks - daemon is enabled by default in Gradle
         cmd = [str(self.wrapper_script)] + task_list
