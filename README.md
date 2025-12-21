@@ -1,130 +1,160 @@
-# Gradle MCP Server
+<div align="center">
 
-A Model Context Protocol (MCP) server that provides tools to interact with Gradle projects using the Gradle Wrapper.
+# 🐘 Gradle MCP Server
 
-## Features
+**A Model Context Protocol (MCP) server for seamless Gradle integration with AI assistants**
 
-- **list_projects** - List all Gradle projects in the workspace
-- **list_project_tasks** - List available tasks for a specific project
-- **run_task** - Execute Gradle tasks (build, test, assemble, etc.)
-- **clean** - Clean build artifacts (separate from run_task for safety)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
+[![FastMCP 2.0+](https://img.shields.io/badge/FastMCP-2.0+-purple.svg)](https://github.com/jlowin/fastmcp)
 
-## Installation
+*Empower your AI coding assistant to build, test, and manage Gradle projects with real-time monitoring*
+
+[Features](#-features) • [Installation](#-installation) • [Quick Start](#-quick-start) • [Web Dashboard](#-web-dashboard) • [API Reference](#-mcp-tools-api) • [Contributing](#-contributing)
+
+</div>
+
+---
+
+## ✨ Features
+
+### 🛠️ Build Automation
+- **Project Discovery** — Automatically detect and list all Gradle projects in your workspace
+- **Task Management** — Browse and execute any Gradle task with full argument support
+- **Multi-Task Execution** — Run multiple tasks in a single command
+- **Safe Cleaning** — Dedicated clean tool prevents accidental artifact deletion
+
+### 📊 Real-Time Monitoring
+- **Live Progress Tracking** — Visual progress updates during task execution
+- **Web Dashboard** — Browser-based monitoring with WebSocket updates
+- **Daemon Management** — Monitor and control Gradle daemon processes
+- **Build Logs** — Searchable, real-time build log viewer
+
+### 🔧 Configuration & Diagnostics
+- **Config Inspection** — View JVM args, daemon settings, and Gradle version
+- **Memory Monitoring** — Track daemon memory usage and health
+- **Intelligent Error Parsing** — Extracts relevant error details from complex build failures
+
+---
+
+## 📸 Web Dashboard
+
+The Gradle MCP Server includes a powerful web dashboard for real-time build monitoring. The dashboard starts automatically when the server runs and is accessible at `http://localhost:3333`.
+
+### Dashboard Overview
+
+<p align="center">
+  <img src="art/dashboard.png" alt="Gradle MCP Dashboard" width="100%">
+</p>
+
+The main dashboard provides:
+- **Daemon Status** — Real-time view of running Gradle daemons with PID, status, and memory usage
+- **Active Builds** — Live tracking of currently executing tasks
+- **Quick Actions** — One-click daemon management (stop all, refresh status)
+- **Auto-Refresh** — WebSocket-powered updates without manual refresh
+
+### Build Logs Viewer
+
+<p align="center">
+  <img src="art/logs.png" alt="Build Logs Viewer" width="100%">
+</p>
+
+The logs viewer offers:
+- **Real-Time Streaming** — Watch build output as it happens
+- **Log Filtering** — Search and filter through build history
+- **Clear Logs** — One-click log clearing for fresh sessions
+- **Persistent History** — Logs persist across page refreshes during a session
+
+---
+
+## 📦 Installation
 
 ### Requirements
-- Python 3.10+
-- FastMCP 2.0+
-- Gradle project with wrapper (`gradlew`)
 
-### Install
+- **Python 3.10+**
+- **Gradle project** with wrapper (`gradlew` / `gradlew.bat`)
+- **MCP-compatible client** (e.g., Claude Desktop, Cursor, VS Code with Copilot)
+
+### Install via pip
 
 ```bash
-# Clone and install
-git clone <repository-url>
+pip install gradle-mcp
+```
+
+### Install from Source
+
+```bash
+git clone https://github.com/jermeyyy/gradle-mcp.git
 cd gradle-mcp
+
+# Using uv (recommended)
 uv sync
 
-# Or with pip
+# Or using pip
 pip install -e .
 ```
 
-## Usage
+---
 
-### Start the Server
+## 🚀 Quick Start
+
+### 1. Start the Server
 
 ```bash
-# Auto-detects gradlew in current directory
+# Navigate to your Gradle project directory
+cd /path/to/your/gradle/project
+
+# Start the MCP server
 gradle-mcp
-
-# Or run directly
-python -m gradle_mcp.server
 ```
 
-### Logging
+The server will:
+1. Auto-detect the Gradle wrapper in the current directory
+2. Start the web dashboard at `http://localhost:3333`
+3. Begin listening for MCP client connections
 
-The server uses FastMCP's built-in logging mechanism to send log messages back to MCP clients:
+### 2. Configure Your MCP Client
 
-- **Tool invocations** - Logs when each tool is called with its parameters
-- **Gradle output** - Debug-level logs of full stdout/stderr from Gradle task execution
-- **Operation progress** - Info messages about projects found, tasks discovered, etc.
-- **Success/errors** - Completion status and error details with structured data
+Add the server to your MCP client configuration. For example, in Claude Desktop's `claude_desktop_config.json`:
 
-**Log levels used:**
-- `DEBUG` - Gradle stdout/stderr output (full build logs)
-- `INFO` - Normal operations (tool calls, results, progress)
-- `ERROR` - Task failures with error details
-
-**Client handling:**
-- Logs are sent through the MCP protocol to the client
-- How clients display these logs depends on their implementation
-- Development clients may show logs in real-time
-
-### Progress Reporting
-
-The server provides real-time progress updates when executing Gradle tasks:
-
-- **Real-time parsing** - Parses Gradle wrapper output to extract actual progress percentages
-- **Progress patterns** - Looks for patterns like `<============-> 93% EXECUTING [19s]` in Gradle output
-- **MCP protocol** - Uses FastMCP's `ctx.report_progress()` to send updates via MCP protocol
-- **Client display** - Clients can show live progress bars or percentage updates
-
-**How it works:**
-1. Gradle tasks run without `-q` (quiet) flag to output progress information
-2. Server reads Gradle output line-by-line in real-time using `subprocess.Popen()`
-3. Regex pattern `r'(\d+)%'` extracts percentage from lines containing progress indicators
-4. Progress updates are sent asynchronously via `await ctx.report_progress(progress, total=100)`
-5. Clients receive these updates and can display them to users
-
-**Applies to:**
-- `run_task` - Shows progress for any Gradle task execution
-- `clean` - Shows progress for cleaning operations
-
-### Error Reporting
-
-When Gradle tasks fail, the server provides comprehensive error messages:
-
-- **Intelligent parsing** - Backward search strategy to find actual error details:
-  1. **Combines stdout and stderr** - Gradle splits output (task failures → stdout, summaries → stderr)
-  2. Locates `FAILURE:` or `BUILD FAILED` markers in combined output
-  3. Searches **backwards** from these markers to find the **first** failed task
-  4. Captures everything from the first failed task onwards (all failures, violations, and summaries)
-- **Complete error details** - Captures **all** error messages from **multiple** failed tasks with their specific violations
-- **Smart fallback** - If no task failures found, includes up to 100 lines before `BUILD FAILED` for maximum context
-- **Structured output** - Returns both the parsed error message and full stdout/stderr for debugging
-
-**How it works:**
-- Gradle outputs task execution and error details to **stdout** (e.g., `> Task :app:detekt FAILED` + violations)
-- Gradle outputs failure summaries to **stderr** (e.g., `FAILURE: Build completed with 2 failures`)
-- The parser combines both streams and searches backwards from summary markers to find all task failures
-- This ensures all error details (detekt violations, compilation errors, test failures) are captured
-
-**Error message examples:**
-
-For multiple linting/analysis failures (detekt, ktlint, etc.):
 ```json
 {
-  "success": false,
-  "error": "> Task :quo-vadis-core:detekt FAILED\n/path/GraphNavHost.kt:100:13: The function GraphNavHostContent appears to be too complex... [CyclomaticComplexMethod]\n/path/GraphNavHost.kt:238:27: This expression contains a magic number... [MagicNumber]\n...\n\n> Task :composeApp:detekt FAILED\n/path/DetailScreen.kt:52:5: The function DetailScreen is too long (137). The maximum length is 60. [LongMethod]\n...\n\nFAILURE: Build completed with 2 failures.\n\n1: Task failed with an exception.\n-----------\n* What went wrong:\nExecution failed for task ':quo-vadis-core:detekt'.\n> Analysis failed with 5 issues.\n...\n\n2: Task failed with an exception.\n-----------\n* What went wrong:\nExecution failed for task ':composeApp:detekt'.\n> Analysis failed with 6 issues.\n...\n\nBUILD FAILED in 1s",
+  "mcpServers": {
+    "gradle": {
+      "command": "gradle-mcp",
+      "env": {
+        "GRADLE_PROJECT_ROOT": "/path/to/your/gradle/project"
+      }
+    }
+  }
 }
 ```
 
-For compilation failures:
-```json
-{
-  "success": false,
-  "error": "FAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':app:compileJava'.\n> Compilation failed; see the compiler error output for details.",
-}
+### 3. Start Building!
+
+Your AI assistant can now execute Gradle commands:
+
+```
+"Build the app module"
+"Run all tests except integration tests"
+"Show me the available tasks for the core module"
+"Check the Gradle daemon status"
 ```
 
-The `error` field contains the most relevant failure information starting from where the actual errors occur, while `stdout` and `stderr` contain complete logs (also sent via DEBUG logging).
+---
 
-- See your MCP client's documentation for log viewing
-- Enable debug logging in your client to see Gradle output
+## 🔧 Configuration
 
 ### Environment Variables
 
-- `GRADLE_PROJECT_ROOT` - Path to Gradle project (default: current directory)
-- `GRADLE_WRAPPER` - Path to gradlew script (default: auto-detected)
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `GRADLE_PROJECT_ROOT` | Root directory of the Gradle project | Current directory |
+| `GRADLE_WRAPPER` | Path to Gradle wrapper script | Auto-detected |
+| `GRADLE_OPTS` | JVM options for Gradle client | — |
+| `JAVA_OPTS` | General Java options | — |
+
+### Example Configuration
 
 ```bash
 # Custom project location
@@ -136,60 +166,117 @@ export GRADLE_WRAPPER=/path/to/custom/gradlew
 gradle-mcp
 ```
 
-## MCP Tools
+---
 
-### list_projects()
+## 📚 MCP Tools API
+
+### Project & Task Management
+
+#### `list_projects()`
 List all Gradle projects in the workspace.
 
-**Returns:** List of projects with name and path
+**Returns:** List of projects with name, path, and description
 
-### list_project_tasks(project: str | None)
-List tasks for a specific project.
+---
 
-**Parameters:**
-- `project` - Project path (e.g., `:app`, or `:` / `None` / `""` for root)
+#### `list_project_tasks(project, include_descriptions, group)`
+List available tasks for a project, optionally filtered by group.
 
-**Returns:** List of tasks with name, description, and group
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `project` | `str \| None` | Project path (e.g., `:app`). Use `None`, `""`, or `:` for root |
+| `include_descriptions` | `bool` | Include task descriptions (default: `False`) |
+| `group` | `str \| None` | Filter by task group (e.g., `Build`, `Verification`) |
 
-### run_task(task: str, args: list[str] | None)
-Run a Gradle task. Cannot run cleaning tasks (use `clean` tool instead).
+**Returns:** Grouped list of tasks
 
-**Parameters:**
-- `task` - Task name with optional project path (e.g., `:app:build`, `build`)
-- `args` - Additional Gradle arguments (e.g., `["-x", "test"]`)
+---
+
+#### `run_task(task, args)`
+Execute one or more Gradle tasks.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `task` | `str \| list[str]` | Task(s) to run. Examples: `build`, `:app:build`, `[':core:build', ':app:assemble']` |
+| `args` | `list[str] \| None` | Additional Gradle arguments (e.g., `['--info', '-x', 'test']`) |
 
 **Returns:** Success status and error message if failed
 
-### clean(project: str | None)
+> ⚠️ **Note:** Cleaning tasks are blocked — use the `clean` tool instead.
+
+---
+
+#### `clean(project)`
 Clean build artifacts for a project.
 
-**Parameters:**
-- `project` - Project path (e.g., `:app`, or `:` / `None` / `""` for root)
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `project` | `str \| None` | Project path (e.g., `:app`). Use `None`, `""`, or `:` for root |
 
 **Returns:** Success status and error message if failed
 
-## Examples
+---
 
-### Using with MCP Client
+### Daemon Management
+
+#### `daemon_status()`
+Get status of all running Gradle daemons.
+
+**Returns:** Running status, list of daemon info (PID, status, memory), and any errors
+
+---
+
+#### `stop_daemon()`
+Stop all Gradle daemons. Useful for freeing memory or resolving daemon issues.
+
+**Returns:** Success status and error message if failed
+
+---
+
+### Configuration
+
+#### `get_gradle_config()`
+Get current Gradle configuration including memory settings.
+
+**Returns:** Configuration object with:
+- `jvm_args` — JVM arguments from gradle.properties
+- `daemon_enabled` — Whether daemon is enabled
+- `parallel_enabled` — Whether parallel execution is enabled
+- `caching_enabled` — Whether build caching is enabled
+- `max_workers` — Maximum worker count
+- `distribution_url` — Gradle distribution URL
+- `gradle_version` — Gradle version
+
+---
+
+## 💡 Usage Examples
+
+### With MCP Client
 
 ```python
-# List all projects
+# Discover projects
 list_projects()
 
-# List tasks for app project
-list_project_tasks(project=":app")
+# List build tasks for a module
+list_project_tasks(project=":app", group="Build")
 
-# Build the app
-run_task(task=":app:build")
+# Build with verbose output
+run_task(task=":app:build", args=["--info"])
 
-# Run tests with skip integration
-run_task(task=":app:test", args=["-x", "integration"])
+# Run tests, skipping integration tests
+run_task(task=":app:test", args=["-x", "integrationTest"])
 
-# Clean the app
-clean(project=":app")
+# Run multiple tasks
+run_task(task=[":core:build", ":app:assemble"])
+
+# Check daemon health
+daemon_status()
+
+# Free up memory
+stop_daemon()
 ```
 
-### As Python Module
+### As Python Library
 
 ```python
 from gradle_mcp.gradle import GradleWrapper
@@ -199,54 +286,62 @@ gradle = GradleWrapper("/path/to/gradle/project")
 # List projects
 projects = gradle.list_projects()
 for project in projects:
-    print(f"Project: {project.name}")
+    print(f"Project: {project.name} at {project.path}")
 
-# List tasks
-tasks = gradle.list_tasks(":app")
-for task in tasks:
-    print(f"  {task.name}: {task.description}")
+# List tasks with descriptions
+tasks = gradle.list_tasks(":app", include_descriptions=True)
+for group in tasks:
+    print(f"\n{group.group}:")
+    for task in group.tasks:
+        print(f"  {task.name}: {task.description}")
 
-# Run task
-result = gradle.run_task(":app:build")
+# Run a task
+result = await gradle.run_task([":app:build"])
 if result["success"]:
-    print("Build succeeded!")
+    print("✅ Build succeeded!")
 else:
-    print(f"Build failed: {result['error']}")
-
-# Clean
-result = gradle.clean(":app")
+    print(f"❌ Build failed: {result['error']}")
 ```
 
-## Development
+---
+
+## 🏗️ Architecture
+
+### Safety by Design
+
+- **Separated Cleaning** — The `run_task` tool blocks all cleaning operations (`clean`, `cleanBuild`, etc.). Use the dedicated `clean` tool for artifact removal.
+- **Gradle Wrapper** — Always uses the project's Gradle wrapper for version consistency
+- **Progress Reporting** — Real-time progress via MCP protocol
+
+### Error Handling
+
+The server provides intelligent error parsing:
+
+1. **Combines stdout/stderr** — Gradle splits output between streams
+2. **Backward search** — Locates failure markers and traces back to root cause
+3. **Multi-failure support** — Captures all failures from multi-module builds
+4. **Contextual fallback** — Includes surrounding context when specific errors aren't found
+
+---
+
+## 🧪 Development
+
+### Setup Development Environment
 
 ```bash
-# Install dev dependencies
+# Clone the repository
+git clone https://github.com/jermeyyy/gradle-mcp.git
+cd gradle-mcp
+
+# Install with dev dependencies
 uv sync --all-extras
-
-# Run tests
-pytest
-
-# Run implementation tests
-python test_implementation.py
 ```
 
-## Architecture
+### Run Tests
 
-### Safety Design
-- `run_task` blocks cleaning tasks (clean, cleanBuild, etc.)
-- `clean` tool is the only way to run cleaning operations
-- Prevents accidental cleanup during build operations
-
-### Task Execution
-- Uses Gradle wrapper for compatibility
-- `-q` flag for quiet output (errors only)
-- `--no-build-cache` for clean execution
-- Progress reporting via FastMCP context
-
-## License
-
-[Add your license here]
-
+```bash
+pytest tests/
+```
 
 ### Code Quality
 
@@ -261,29 +356,57 @@ ruff check src/
 mypy src/
 ```
 
-### Running Tests
-
-```bash
-pytest tests/
-```
-
-## Project Structure
+### Project Structure
 
 ```
 gradle-mcp/
 ├── src/gradle_mcp/
-│   ├── __init__.py          # Package initialization
-│   ├── server.py            # MCP server implementation
-│   └── gradle.py            # Gradle wrapper interface
-├── tests/                   # Test suite
-├── pyproject.toml          # Project configuration
-└── README.md               # This file
+│   ├── __init__.py           # Package initialization
+│   ├── server.py             # MCP server implementation
+│   ├── gradle.py             # Gradle wrapper interface
+│   └── dashboard/            # Web dashboard
+│       ├── app.py            # Flask application
+│       ├── daemon_monitor.py # Daemon monitoring
+│       ├── log_store.py      # Log management
+│       ├── templates/        # HTML templates
+│       └── static/           # CSS/JS assets
+├── tests/                    # Test suite
+├── art/                      # Screenshots and artwork
+├── pyproject.toml            # Project configuration
+└── README.md
 ```
 
-## License
+---
 
-MIT
+## 🤝 Contributing
 
-## Contributing
+Contributions are welcome! Here's how you can help:
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+1. **Fork** the repository
+2. **Create** a feature branch (`git checkout -b feature/amazing-feature`)
+3. **Commit** your changes (`git commit -m 'Add amazing feature'`)
+4. **Push** to the branch (`git push origin feature/amazing-feature`)
+5. **Open** a Pull Request
+
+### Ideas for Contribution
+
+- [ ] Additional build system support (Maven, Bazel)
+- [ ] Enhanced error visualization in dashboard
+- [ ] Build statistics and history
+- [ ] Custom task presets
+
+---
+
+## 📄 License
+
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+
+---
+
+<div align="center">
+
+**Built with ❤️ for the Gradle and AI community**
+
+[Report Bug](https://github.com/jermeyyy/gradle-mcp/issues) • [Request Feature](https://github.com/jermeyyy/gradle-mcp/issues)
+
+</div>

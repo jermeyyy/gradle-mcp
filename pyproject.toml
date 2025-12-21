@@ -43,9 +43,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project.urls]
-Homepage = "https://github.com/yourusername/gradle-mcp"
-Repository = "https://github.com/yourusername/gradle-mcp"
-Issues = "https://github.com/yourusername/gradle-mcp/issues"
+Homepage = "https://github.com/jermeyyy/gradle-mcp"
+Repository = "https://github.com/jermeyyy/gradle-mcp"
+Issues = "https://github.com/jermeyyy/gradle-mcp/issues"
 
 [tool.black]
 line-length = 100
