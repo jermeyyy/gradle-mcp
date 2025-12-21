@@ -17,8 +17,10 @@ if TYPE_CHECKING:
 # Import log_store at runtime (not just type checking) for actual logging
 try:
     from gradle_mcp.dashboard import log_store as _log_store
+    from gradle_mcp.dashboard import emit_daemons_changed as _emit_daemons_changed
 except ImportError:
     _log_store = None
+    _emit_daemons_changed = None
 
 # Configure logger for Gradle output
 logger = logging.getLogger("gradle_mcp.gradle")
@@ -70,6 +72,71 @@ class GroupedTasks:
 
     group: str
     tasks: list[TaskWithDescription] | list[str]
+
+
+def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
+    """Classify the log level of a Gradle output line.
+
+    With --console=plain, Gradle outputs clean text that's easier to parse.
+    This function analyzes the message content to determine the appropriate
+    log level based on Gradle's standard output patterns.
+
+    Args:
+        message: The log message to classify.
+        is_stderr: Whether the message came from stderr (used as a hint, not definitive).
+
+    Returns:
+        Log level: 'ERROR', 'WARN', 'INFO', or 'DEBUG'.
+    """
+    msg_stripped = message.strip()
+    
+    # Empty lines are just INFO
+    if not msg_stripped:
+        return "INFO"
+
+    # Task status lines: "> Task :app:build FAILED" -> ERROR
+    if msg_stripped.startswith("> Task"):
+        if "FAILED" in msg_stripped:
+            return "ERROR"
+        return "INFO"
+
+    # Gradle failure sections
+    if msg_stripped.startswith("FAILURE:") or msg_stripped.startswith("* What went wrong:"):
+        return "ERROR"
+    
+    # Build result lines
+    if "BUILD FAILED" in msg_stripped:
+        return "ERROR"
+    if "BUILD SUCCESSFUL" in msg_stripped:
+        return "INFO"
+
+    # Compilation/execution errors (e.g., "e: file.kt:10:5 error message")
+    if msg_stripped.startswith("e:") or msg_stripped.startswith("E:"):
+        return "ERROR"
+    
+    # Warnings (e.g., "w: file.kt:10:5 warning message")
+    if msg_stripped.startswith("w:") or msg_stripped.startswith("W:"):
+        return "WARN"
+
+    # Deprecation warnings typically contain these phrases
+    msg_lower = msg_stripped.lower()
+    if "deprecated" in msg_lower or "deprecation" in msg_lower:
+        return "WARN"
+    
+    # Explicit error/warning markers from various tools
+    if ": error:" in msg_lower or ": error " in msg_lower:
+        return "ERROR"
+    if ": warning:" in msg_lower or ": warning " in msg_lower:
+        return "WARN"
+
+    # Exception stack traces
+    if msg_stripped.startswith("Caused by:") or msg_stripped.startswith("at "):
+        return "ERROR"
+    if "Exception" in msg_stripped and (":" in msg_stripped or "at " in message):
+        return "ERROR"
+
+    # Everything else is INFO - don't assume stderr means error
+    return "INFO"
 
 
 class GradleWrapper:
@@ -660,7 +727,8 @@ class GradleWrapper:
             self._validate_gradle_args(args, task_list)
 
         # Build command with all tasks - daemon is enabled by default in Gradle
-        cmd = [str(self.wrapper_script)] + task_list
+        # Use --console=plain for clean, parseable output without ANSI codes
+        cmd = [str(self.wrapper_script), "--console=plain"] + task_list
 
         if args:
             cmd.extend(args)
@@ -684,6 +752,13 @@ class GradleWrapper:
                 env=self._build_execution_environment(),
             )
 
+            # Notify dashboard that a task started (may have spawned a new daemon)
+            if _emit_daemons_changed:
+                try:
+                    _emit_daemons_changed()
+                except Exception:
+                    pass
+
             # Stream output in real-time while collecting it
             stdout_lines: list[str] = []
             stderr_lines: list[str] = []
@@ -699,7 +774,7 @@ class GradleWrapper:
                     lines.append(decoded)
                     # Log to shared log_store for dashboard
                     if _log_store and decoded.strip():
-                        level = "ERROR" if is_stderr else "INFO"
+                        level = _classify_gradle_log_level(decoded, is_stderr)
                         _log_store.add_log(decoded, level)
 
             # Handle timeout with streaming
@@ -816,7 +891,8 @@ class GradleWrapper:
         is_root = project is None or project == "" or project == ":"
         project_arg = "" if is_root else f"{project}:"
         # Build command - daemon is enabled by default
-        cmd = [str(self.wrapper_script), f"{project_arg}clean"]
+        # Use --console=plain for clean, parseable output without ANSI codes
+        cmd = [str(self.wrapper_script), "--console=plain", f"{project_arg}clean"]
 
         logger.info(f"Executing: {' '.join(cmd)}")
 
@@ -837,6 +913,13 @@ class GradleWrapper:
                 env=self._build_execution_environment(),
             )
 
+            # Notify dashboard that a task started (may have spawned a new daemon)
+            if _emit_daemons_changed:
+                try:
+                    _emit_daemons_changed()
+                except Exception:
+                    pass
+
             # Stream output in real-time while collecting it
             stdout_lines: list[str] = []
             stderr_lines: list[str] = []
@@ -852,7 +935,7 @@ class GradleWrapper:
                     lines.append(decoded)
                     # Log to shared log_store for dashboard
                     if _log_store and decoded.strip():
-                        level = "ERROR" if is_stderr else "INFO"
+                        level = _classify_gradle_log_level(decoded, is_stderr)
                         _log_store.add_log(decoded, level)
 
             # Handle timeout with streaming
@@ -895,7 +978,14 @@ class GradleWrapper:
                     logger.debug(line)
             for line in stderr_lines:
                 if line.strip():
-                    logger.error(line)
+                    # Use appropriate log level based on content, not just stderr
+                    level = _classify_gradle_log_level(line, is_stderr=True)
+                    if level == "ERROR":
+                        logger.error(line)
+                    elif level == "WARN":
+                        logger.warning(line)
+                    else:
+                        logger.debug(line)
 
             # Report progress if context is available (final progress)
             if ctx:

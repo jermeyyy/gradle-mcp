@@ -169,12 +169,14 @@
                                 ${daemon.last_activity ? formatTime(daemon.last_activity) : '—'}
                             </td>
                             <td>
-                                <button class="btn btn-secondary btn-sm" onclick="viewLogs('${daemon.pid}')">
-                                    <span class="icon icon-logs"></span> Logs
-                                </button>
-                                <button class="btn btn-danger btn-sm" onclick="stopDaemon('${daemon.pid}')">
-                                    <span class="icon icon-stop"></span> Stop
-                                </button>
+                                <div style="display: flex; gap: 8px; align-items: center;">
+                                    <button class="btn btn-secondary btn-sm" onclick="viewLogs('${daemon.pid}')">
+                                        <span class="icon icon-logs"></span> Logs
+                                    </button>
+                                    <button class="btn btn-danger btn-sm" onclick="stopDaemon('${daemon.pid}')">
+                                        Stop
+                                    </button>
+                                </div>
                             </td>
                         </tr>
                     `).join('')}
@@ -214,6 +216,8 @@
 
             if (result.success) {
                 alert(`Daemon ${pid} stopped successfully`);
+                // Refresh dashboard data
+                refreshDashboard();
             } else {
                 alert(`Failed to stop daemon: ${result.error || 'Unknown error'}`);
             }
@@ -237,6 +241,8 @@
 
             if (result.success) {
                 alert('All daemons stopped successfully');
+                // Refresh dashboard data
+                refreshDashboard();
             } else {
                 alert(`Failed to stop daemons: ${result.error || 'Unknown error'}`);
             }
@@ -247,6 +253,16 @@
             btn.disabled = false;
             btn.innerHTML = 'Stop All Daemons';
         }
+    }
+
+    // Refresh all dashboard data
+    function refreshDashboard() {
+        socket.emit('request_daemons');
+        // Also fetch builds via REST API since there's no socket event for it
+        fetch('/api/builds')
+            .then(response => response.json())
+            .then(builds => renderActiveBuilds(builds))
+            .catch(error => console.error('Failed to refresh builds:', error));
     }
 
     // View logs for a daemon - all build output goes to 'gradle' logs

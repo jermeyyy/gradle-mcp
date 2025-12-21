@@ -150,6 +150,12 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         sessions = monitor.get_active_sessions()
         return jsonify([s.to_dict() for s in sessions])
 
+    @app.route("/api/builds")
+    def api_builds() -> Any:
+        """API endpoint to get active builds."""
+        builds = log_store.get_active_builds()
+        return jsonify(builds)
+
     @app.route("/api/logs/<daemon_pid>")
     def api_logs(daemon_pid: str) -> Any:
         """API endpoint to get build logs."""
