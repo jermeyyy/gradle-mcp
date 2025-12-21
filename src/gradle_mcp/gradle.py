@@ -2,8 +2,8 @@
 
 import asyncio
 import logging
+import os
 import re
-import select
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -12,6 +12,13 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from fastmcp import Context
+    from gradle_mcp.dashboard.daemon_monitor import DaemonMonitor
+
+# Import log_store at runtime (not just type checking) for actual logging
+try:
+    from gradle_mcp.dashboard import log_store as _log_store
+except ImportError:
+    _log_store = None
 
 # Configure logger for Gradle output
 logger = logging.getLogger("gradle_mcp.gradle")
@@ -149,6 +156,8 @@ class GradleWrapper:
         """
         self.project_root = Path(project_root or ".")
         self.wrapper_script = self._find_wrapper_script()
+        self._gradle_properties: dict[str, str] | None = None
+        self._wrapper_properties: dict[str, str] | None = None
 
     def _find_wrapper_script(self) -> Path:
         """Find the Gradle wrapper script.
@@ -166,6 +175,113 @@ class GradleWrapper:
                 "Please ensure gradlew script exists in the project root."
             )
         return gradle_wrapper
+
+    def _read_gradle_properties(self) -> dict[str, str]:
+        """Read gradle.properties from project root.
+
+        Parses key=value pairs from the gradle.properties file,
+        ignoring comments (lines starting with #) and empty lines.
+
+        Returns:
+            Dictionary of property key-value pairs.
+            Returns empty dict if file doesn't exist.
+        """
+        properties_path = self.project_root / "gradle.properties"
+        try:
+            properties: dict[str, str] = {}
+            with open(properties_path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    # Skip empty lines and comments
+                    if not line or line.startswith("#"):
+                        continue
+                    # Parse key=value pairs
+                    if "=" in line:
+                        key, _, value = line.partition("=")
+                        properties[key.strip()] = value.strip()
+            return properties
+        except FileNotFoundError:
+            return {}
+
+    def _read_wrapper_properties(self) -> dict[str, str]:
+        """Read gradle-wrapper.properties from gradle/wrapper directory.
+
+        Parses key=value pairs from the gradle-wrapper.properties file,
+        ignoring comments (lines starting with #) and empty lines.
+
+        Returns:
+            Dictionary of property key-value pairs.
+            Returns empty dict if file doesn't exist.
+        """
+        properties_path = self.project_root / "gradle" / "wrapper" / "gradle-wrapper.properties"
+        try:
+            properties: dict[str, str] = {}
+            with open(properties_path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    # Skip empty lines and comments
+                    if not line or line.startswith("#"):
+                        continue
+                    # Parse key=value pairs
+                    if "=" in line:
+                        key, _, value = line.partition("=")
+                        properties[key.strip()] = value.strip()
+            return properties
+        except FileNotFoundError:
+            return {}
+
+    @property
+    def gradle_properties(self) -> dict[str, str]:
+        """Lazily load and return gradle.properties.
+
+        Returns:
+            Dictionary of property key-value pairs from gradle.properties.
+        """
+        if self._gradle_properties is None:
+            self._gradle_properties = self._read_gradle_properties()
+        return self._gradle_properties
+
+    @property
+    def wrapper_properties(self) -> dict[str, str]:
+        """Lazily load and return gradle-wrapper.properties.
+
+        Returns:
+            Dictionary of property key-value pairs from gradle-wrapper.properties.
+        """
+        if self._wrapper_properties is None:
+            self._wrapper_properties = self._read_wrapper_properties()
+        return self._wrapper_properties
+
+    def _build_execution_environment(self) -> dict[str, str]:
+        """Build the environment dictionary for subprocess execution.
+
+        Creates a proper execution environment by:
+        - Starting with a copy of the current environment
+        - Reading org.gradle.jvmargs from gradle.properties and setting GRADLE_OPTS
+        - Merging any existing GRADLE_OPTS (append, don't replace)
+        - Setting GRADLE_USER_HOME if not already set
+
+        Returns:
+            Complete environment dictionary for subprocess calls.
+        """
+        env = os.environ.copy()
+
+        # Read JVM args from gradle.properties
+        jvm_args = self.gradle_properties.get("org.gradle.jvmargs")
+        if jvm_args:
+            existing_opts = env.get("GRADLE_OPTS", "")
+            if existing_opts:
+                # Append to existing GRADLE_OPTS
+                env["GRADLE_OPTS"] = f"{existing_opts} {jvm_args}"
+            else:
+                env["GRADLE_OPTS"] = jvm_args
+
+        # Set GRADLE_USER_HOME if not already set
+        if "GRADLE_USER_HOME" not in env:
+            gradle_user_home = os.path.expanduser("~/.gradle")
+            env["GRADLE_USER_HOME"] = gradle_user_home
+
+        return env
 
     def _is_cleaning_task(self, task: str) -> bool:
         """Check if a task is a cleaning task.
@@ -361,6 +477,7 @@ class GradleWrapper:
                 capture_output=True,
                 text=True,
                 check=True,
+                env=self._build_execution_environment(),
             )
 
             projects = []
@@ -437,6 +554,7 @@ class GradleWrapper:
                 capture_output=True,
                 text=True,
                 check=True,
+                env=self._build_execution_environment(),
             )
 
             # Use dict to group tasks by group name, preserving order
@@ -504,7 +622,12 @@ class GradleWrapper:
             raise RuntimeError(f"Failed to list tasks for project {project}: {e.stderr}") from e
 
     async def run_task(
-        self, tasks: str | list[str], args: list[str] | None = None, ctx: "Context | None" = None
+        self,
+        tasks: str | list[str],
+        args: list[str] | None = None,
+        ctx: "Context | None" = None,
+        timeout: int | None = None,
+        daemon_monitor: "DaemonMonitor | None" = None,
     ) -> dict:
         """Run one or more Gradle tasks with real-time progress reporting.
 
@@ -512,6 +635,8 @@ class GradleWrapper:
             tasks: Task(s) to run. Single string or list of task names.
             args: Additional Gradle arguments. Daemon is enabled by default.
             ctx: Optional FastMCP Context for progress reporting.
+            timeout: Optional timeout in seconds. If specified, the task will be
+                     terminated if it exceeds this duration.
 
         Returns:
             Dictionary with 'success' (bool) and 'error' (str or None).
@@ -542,87 +667,142 @@ class GradleWrapper:
 
         logger.info(f"Executing: {' '.join(cmd)}")
 
+        # Track this build in the dashboard
+        build_id = None
         try:
-            process = subprocess.Popen(
-                cmd,
+            build_id = _log_store.start_build(" ".join(task_list))
+        except Exception:
+            pass
+
+        process: asyncio.subprocess.Process | None = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
                 cwd=str(self.project_root),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._build_execution_environment(),
             )
 
+            # Stream output in real-time while collecting it
             stdout_lines: list[str] = []
             stderr_lines: list[str] = []
 
-            # Pattern to match Gradle progress: <============-> 93% EXECUTING [19s]
-            progress_pattern = re.compile(r"(\d+)%")
+            async def read_stream(
+                stream: asyncio.StreamReader, lines: list[str], is_stderr: bool = False
+            ) -> None:
+                while True:
+                    line = await stream.readline()
+                    if not line:
+                        break
+                    decoded = line.decode().rstrip()
+                    lines.append(decoded)
+                    # Log to shared log_store for dashboard
+                    if _log_store and decoded.strip():
+                        level = "ERROR" if is_stderr else "INFO"
+                        _log_store.add_log(decoded, level)
 
-            # Read output in real-time using non-blocking approach
-            while process.poll() is None:
-                # Use select to check if data is available (Unix-only)
-                if sys.platform != "win32" and process.stdout and process.stderr:
-                    readable, _, _ = select.select([process.stdout, process.stderr], [], [], 0.1)
-
-                    for stream in readable:
-                        line = stream.readline()
-                        if line:
-                            is_stderr = stream == process.stderr
-                            if is_stderr:
-                                stderr_lines.append(line)
-                                logger.debug(line.rstrip())
-                            else:
-                                stdout_lines.append(line)
-                                logger.debug(line.rstrip())
-
-                                # Parse progress
-                                if ctx and "%" in line:
-                                    match = progress_pattern.search(line)
-                                    if match:
-                                        progress = int(match.group(1))
-                                        await ctx.report_progress(progress=progress, total=100)
+            # Handle timeout with streaming
+            try:
+                if timeout:
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            read_stream(process.stdout, stdout_lines, False),
+                            read_stream(process.stderr, stderr_lines, True),
+                        ),
+                        timeout=timeout,
+                    )
                 else:
-                    # Fallback for Windows or if streams are not available
-                    await asyncio.sleep(0.1)
+                    await asyncio.gather(
+                        read_stream(process.stdout, stdout_lines, False),
+                        read_stream(process.stderr, stderr_lines, True),
+                    )
+                await process.wait()
+            except asyncio.TimeoutError:
+                # Graceful termination first
+                logger.warning(f"Task timed out after {timeout} seconds, terminating process...")
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    # Force kill if graceful termination fails
+                    logger.warning("Process did not terminate gracefully, killing...")
+                    process.kill()
+                    await process.wait()
+                if daemon_monitor:
+                    daemon_monitor.add_log("gradle", f"Task timed out after {timeout} seconds", "ERROR")
+                return {"success": False, "error": f"Task timed out after {timeout} seconds"}
 
-            # Read any remaining output after process completes
-            if process.stdout:
-                remaining_out = process.stdout.read()
-                if remaining_out:
-                    stdout_lines.append(remaining_out)
-                    for line in remaining_out.split("\n"):
-                        if line.strip():
-                            logger.debug(line.rstrip())
+            stdout = "\n".join(stdout_lines)
+            stderr = "\n".join(stderr_lines)
 
-            if process.stderr:
-                remaining_err = process.stderr.read()
-                if remaining_err:
-                    stderr_lines.append(remaining_err)
-                    for line in remaining_err.split("\n"):
-                        if line.strip():
-                            logger.debug(line.rstrip())
+            # Log output for debugging
+            for line in stdout_lines:
+                if line.strip():
+                    logger.debug(line)
+            for line in stderr_lines:
+                if line.strip():
+                    logger.debug(line)
 
-            stdout = "".join(stdout_lines)
-            stderr = "".join(stderr_lines)
+            # Report progress if context is available (final progress)
+            if ctx:
+                await ctx.report_progress(progress=100, total=100)
 
             if process.returncode == 0:
-                logger.info(f"Task {task} completed successfully")
+                logger.info(f"Task {task_list} completed successfully")
+                # End build tracking
+                if build_id and _log_store:
+                    try:
+                        _log_store.end_build(build_id)
+                    except Exception:
+                        pass
                 return {"success": True, "error": None}
             else:
                 # Extract comprehensive error message using helper method
                 error_message = self._extract_error_message(stdout, stderr, "Task failed")
-                logger.error(f"Task {task} failed: {error_message}")
+                logger.error(f"Task {task_list} failed: {error_message}")
+                # End build tracking
+                if build_id and _log_store:
+                    try:
+                        _log_store.end_build(build_id)
+                    except Exception:
+                        pass
                 return {"success": False, "error": error_message}
 
         except Exception as e:
-            logger.error(f"Task {task} failed with exception: {e}")
+            # Ensure process cleanup on any exception
+            if process and process.returncode is None:
+                logger.warning(f"Exception occurred, cleaning up process: {e}")
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+            logger.error(f"Task {task_list} failed with exception: {e}")
+            # End build tracking
+            if build_id and _log_store:
+                try:
+                    _log_store.end_build(build_id)
+                except Exception:
+                    pass
             return {"success": False, "error": str(e)}
 
-    async def clean(self, project: str | None = None, ctx: "Context | None" = None) -> dict:
+    async def clean(
+        self,
+        project: str | None = None,
+        ctx: "Context | None" = None,
+        timeout: int | None = None,
+        daemon_monitor: "DaemonMonitor | None" = None,
+    ) -> dict:
         """Run the clean task for a project.
 
         Args:
             project: Project path (e.g., ':app'). Use ':' or empty string or None for root project.
             ctx: FastMCP context for progress reporting and logging.
+            timeout: Optional timeout in seconds. If specified, the task will be
+                     terminated if it exceeds this duration.
+            daemon_monitor: Optional DaemonMonitor for logging to the dashboard.
 
         Returns:
             Dictionary with 'success', 'error' keys.
@@ -640,75 +820,252 @@ class GradleWrapper:
 
         logger.info(f"Executing: {' '.join(cmd)}")
 
+        # Track this build in the dashboard
+        build_id = None
         try:
-            progress_pattern = re.compile(r"(\d+)%")
+            build_id = _log_store.start_build(f"{project_arg}clean")
+        except Exception:
+            pass
 
-            process = subprocess.Popen(
-                cmd,
+        process: asyncio.subprocess.Process | None = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
                 cwd=str(self.project_root),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._build_execution_environment(),
             )
 
+            # Stream output in real-time while collecting it
             stdout_lines: list[str] = []
             stderr_lines: list[str] = []
 
-            # Read output in real-time using non-blocking approach
-            while process.poll() is None:
-                # Use select to check if data is available (Unix-only)
-                if sys.platform != "win32" and process.stdout and process.stderr:
-                    readable, _, _ = select.select([process.stdout, process.stderr], [], [], 0.1)
+            async def read_stream(
+                stream: asyncio.StreamReader, lines: list[str], is_stderr: bool = False
+            ) -> None:
+                while True:
+                    line = await stream.readline()
+                    if not line:
+                        break
+                    decoded = line.decode().rstrip()
+                    lines.append(decoded)
+                    # Log to shared log_store for dashboard
+                    if _log_store and decoded.strip():
+                        level = "ERROR" if is_stderr else "INFO"
+                        _log_store.add_log(decoded, level)
 
-                    for stream in readable:
-                        line = stream.readline()
-                        if line:
-                            is_stderr = stream == process.stderr
-                            if is_stderr:
-                                stderr_lines.append(line)
-                                logger.error(line.rstrip())
-                            else:
-                                stdout_lines.append(line)
-                                logger.debug(line.rstrip())
-
-                                # Parse progress
-                                if ctx and "%" in line:
-                                    match = progress_pattern.search(line)
-                                    if match:
-                                        progress = int(match.group(1))
-                                        await ctx.report_progress(progress=progress, total=100)
+            # Handle timeout with streaming
+            try:
+                if timeout:
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            read_stream(process.stdout, stdout_lines, False),
+                            read_stream(process.stderr, stderr_lines, True),
+                        ),
+                        timeout=timeout,
+                    )
                 else:
-                    # Fallback for Windows or if streams are not available
-                    await asyncio.sleep(0.1)
+                    await asyncio.gather(
+                        read_stream(process.stdout, stdout_lines, False),
+                        read_stream(process.stderr, stderr_lines, True),
+                    )
+                await process.wait()
+            except asyncio.TimeoutError:
+                # Graceful termination first
+                logger.warning(f"Clean timed out after {timeout} seconds, terminating process...")
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    # Force kill if graceful termination fails
+                    logger.warning("Process did not terminate gracefully, killing...")
+                    process.kill()
+                    await process.wait()
+                if daemon_monitor:
+                    daemon_monitor.add_log("gradle", f"Clean timed out after {timeout} seconds", "ERROR")
+                return {"success": False, "error": f"Clean timed out after {timeout} seconds"}
 
-            # Read any remaining output after process completes
-            if process.stdout:
-                remaining_out = process.stdout.read()
-                if remaining_out:
-                    stdout_lines.append(remaining_out)
-                    for line in remaining_out.split("\n"):
-                        if line.strip():
-                            logger.debug(line.rstrip())
+            stdout = "\n".join(stdout_lines)
+            stderr = "\n".join(stderr_lines)
 
-            if process.stderr:
-                remaining_err = process.stderr.read()
-                if remaining_err:
-                    stderr_lines.append(remaining_err)
-                    for line in remaining_err.split("\n"):
-                        if line.strip():
-                            logger.error(line.rstrip())
+            # Log output for debugging
+            for line in stdout_lines:
+                if line.strip():
+                    logger.debug(line)
+            for line in stderr_lines:
+                if line.strip():
+                    logger.error(line)
 
-            stdout = "".join(stdout_lines)
-            stderr = "".join(stderr_lines)
+            # Report progress if context is available (final progress)
+            if ctx:
+                await ctx.report_progress(progress=100, total=100)
 
             if process.returncode == 0:
                 logger.info(f"Clean completed successfully for project {project or 'root'}")
+                # End build tracking
+                if build_id and _log_store:
+                    try:
+                        _log_store.end_build(build_id)
+                    except Exception:
+                        pass
                 return {"success": True, "error": None}
             else:
                 # Extract comprehensive error message using helper method
                 error_message = self._extract_error_message(stdout, stderr, "Clean failed")
                 logger.error(f"Clean failed: {error_message}")
+                # End build tracking
+                if build_id and _log_store:
+                    try:
+                        _log_store.end_build(build_id)
+                    except Exception:
+                        pass
+                return {"success": False, "error": error_message}
+
+        except Exception as e:
+            # Ensure process cleanup on any exception
+            if process and process.returncode is None:
+                logger.warning(f"Exception occurred, cleaning up process: {e}")
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+            logger.error(f"Clean failed with exception: {e}")
+            # End build tracking
+            if build_id and _log_store:
+                try:
+                    _log_store.end_build(build_id)
+                except Exception:
+                    pass
+            return {"success": False, "error": str(e)}
+
+    async def daemon_status(self) -> dict:
+        """Get status of Gradle daemons.
+
+        Returns:
+            dict with 'success' bool, 'output' str (daemon status info), and optional 'error' str.
+        """
+        cmd = [str(self.wrapper_script), "--status"]
+
+        logger.info(f"Executing: {' '.join(cmd)}")
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(self.project_root),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._build_execution_environment(),
+            )
+
+            stdout, stderr = await process.communicate()
+            stdout_str = stdout.decode() if stdout else ""
+            stderr_str = stderr.decode() if stderr else ""
+
+            if process.returncode == 0:
+                logger.info("Daemon status retrieved successfully")
+                return {"success": True, "output": stdout_str, "error": None}
+            else:
+                error_message = stderr_str or stdout_str or "Failed to get daemon status"
+                logger.error(f"Daemon status failed: {error_message}")
+                return {"success": False, "output": stdout_str, "error": error_message}
+        except Exception as e:
+            logger.error(f"Daemon status failed with exception: {e}")
+            return {"success": False, "output": "", "error": str(e)}
+
+    async def stop_daemon(self) -> dict:
+        """Stop all Gradle daemons.
+
+        Returns:
+            dict with 'success' bool and optional 'error' str.
+        """
+        cmd = [str(self.wrapper_script), "--stop"]
+
+        logger.info(f"Executing: {' '.join(cmd)}")
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(self.project_root),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._build_execution_environment(),
+            )
+
+            stdout, stderr = await process.communicate()
+            stdout_str = stdout.decode() if stdout else ""
+            stderr_str = stderr.decode() if stderr else ""
+
+            if process.returncode == 0:
+                logger.info("Gradle daemons stopped successfully")
+                return {"success": True, "error": None}
+            else:
+                error_message = self._extract_error_message(
+                    stdout_str, stderr_str, "Failed to stop daemons"
+                )
+                logger.error(f"Stop daemon failed: {error_message}")
                 return {"success": False, "error": error_message}
         except Exception as e:
-            logger.error(f"Clean failed with exception: {e}")
+            logger.error(f"Stop daemon failed with exception: {e}")
             return {"success": False, "error": str(e)}
+
+    def get_config(self) -> dict:
+        """Get current Gradle configuration including memory settings.
+
+        Returns:
+            dict with:
+            - jvm_args: str | None (from gradle.properties org.gradle.jvmargs)
+            - daemon_enabled: bool | None (from org.gradle.daemon)
+            - parallel_enabled: bool | None (from org.gradle.parallel)
+            - caching_enabled: bool | None (from org.gradle.caching)
+            - max_workers: int | None (from org.gradle.workers.max)
+            - distribution_url: str | None (from wrapper properties)
+            - gradle_version: str | None (extracted from distribution URL)
+        """
+
+        def parse_bool(value: str | None) -> bool | None:
+            """Parse a boolean string value."""
+            if value is None:
+                return None
+            return value.lower() == "true"
+
+        def parse_int(value: str | None) -> int | None:
+            """Parse an integer string value."""
+            if value is None:
+                return None
+            try:
+                return int(value)
+            except ValueError:
+                return None
+
+        def extract_gradle_version(distribution_url: str | None) -> str | None:
+            """Extract Gradle version from distribution URL.
+
+            Examples:
+                - https://services.gradle.org/distributions/gradle-8.5-bin.zip -> 8.5
+                - https://services.gradle.org/distributions/gradle-8.5-all.zip -> 8.5
+            """
+            if distribution_url is None:
+                return None
+            # Match patterns like gradle-8.5-bin.zip or gradle-8.5-all.zip
+            match = re.search(r"gradle-([\d.]+(?:-\w+)?)-(?:bin|all)\.zip", distribution_url)
+            if match:
+                return match.group(1)
+            return None
+
+        gradle_props = self.gradle_properties
+        wrapper_props = self.wrapper_properties
+
+        distribution_url = wrapper_props.get("distributionUrl")
+
+        return {
+            "jvm_args": gradle_props.get("org.gradle.jvmargs"),
+            "daemon_enabled": parse_bool(gradle_props.get("org.gradle.daemon")),
+            "parallel_enabled": parse_bool(gradle_props.get("org.gradle.parallel")),
+            "caching_enabled": parse_bool(gradle_props.get("org.gradle.caching")),
+            "max_workers": parse_int(gradle_props.get("org.gradle.workers.max")),
+            "distribution_url": distribution_url,
+            "gradle_version": extract_gradle_version(distribution_url),
+        }

@@ -1,0 +1,263 @@
+{% extends "base.html" %}
+
+{% block title %}Gradle MCP Dashboard{% endblock %}
+
+{% block content %}
+<header>
+    <div class="container">
+        <h1><img src="{{ url_for('static', filename='gradle_logo.png') }}" alt="Gradle" class="header-icon"> Gradle MCP Dashboard</h1>
+        <div>
+            <span id="status-indicator" class="text-small text-muted" style="margin-right: 15px;">
+                <span class="spinner"></span> Refreshing...
+            </span>
+            <button class="btn btn-danger" onclick="stopAllDaemons()" id="stop-all-btn">
+                Stop All Daemons
+            </button>
+        </div>
+    </div>
+</header>
+
+<div class="container">
+    <!-- Active Builds Card (shows BUSY daemons) -->
+    <div class="card">
+        <div class="card-header">
+            <h2><span class="icon icon-build"></span> Active Builds</h2>
+            <span class="text-small text-muted" id="build-count">0 builds</span>
+        </div>
+        <div class="card-body" id="builds-container">
+            <div class="empty-state">
+                <span class="icon icon-loading icon-large"></span>
+                <p>Loading...</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Daemons Card -->
+    <div class="card">
+        <div class="card-header">
+            <h2><span class="icon icon-daemon"></span> Gradle Daemons</h2>
+            <span class="text-small text-muted" id="daemon-count">0 daemons</span>
+        </div>
+        <div class="card-body" id="daemons-container">
+            <div class="empty-state">
+                <span class="icon icon-loading icon-large"></span>
+                <p>Loading daemons...</p>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    // Socket.IO connection
+    const socket = io();
+    let isConnected = false;
+
+    // Connection status
+    socket.on('connect', () => {
+        isConnected = true;
+        updateStatus('Connected', 'icon-check');
+        console.log('WebSocket connected');
+    });
+
+    socket.on('disconnect', () => {
+        isConnected = false;
+        updateStatus('Disconnected', 'icon-warning');
+        console.log('WebSocket disconnected');
+    });
+
+    // Handle daemon updates from server
+    socket.on('daemons_update', (daemons) => {
+        renderDaemons(daemons);
+        updateStatus('Live', 'icon-check');
+    });
+
+    // Handle active builds updates from server
+    socket.on('builds_update', (builds) => {
+        renderActiveBuilds(builds);
+        updateStatus('Live', 'icon-check');
+    });
+
+    // Handle daemon change notification - request fresh data
+    socket.on('daemons_changed', () => {
+        socket.emit('request_daemons');
+    });
+
+    function updateStatus(text, iconClass) {
+        const statusIndicator = document.getElementById('status-indicator');
+        const now = new Date().toLocaleTimeString();
+        statusIndicator.innerHTML = `<span class="icon ${iconClass}"></span> ${text} (${now})`;
+    }
+
+    // Render active builds (from internal tracking)
+    function renderActiveBuilds(builds) {
+        const container = document.getElementById('builds-container');
+        const countEl = document.getElementById('build-count');
+
+        countEl.textContent = `${builds.length} build${builds.length !== 1 ? 's' : ''} running`;
+
+        if (builds.length === 0) {
+            container.innerHTML = `
+                <div class="empty-state">
+                    <span class="icon icon-check icon-large"></span>
+                    <p>No builds currently running</p>
+                    <p class="text-small text-muted mt-2">Active builds will appear here</p>
+                </div>
+            `;
+            return;
+        }
+
+        const cards = builds.map(build => `
+            <div class="build-card">
+                <div class="build-info">
+                    <span class="badge badge-busy">BUILDING</span>
+                    <span class="build-task"><code>${build.task}</code></span>
+                    <span class="build-time text-muted">Started: ${formatTime(build.start_time)}</span>
+                </div>
+                <div class="build-actions">
+                    <button class="btn btn-secondary btn-sm" onclick="viewLogs()">
+                        <span class="icon icon-logs"></span> View Output
+                    </button>
+                </div>
+            </div>
+        `).join('');
+
+        container.innerHTML = `<div class="build-list">${cards}</div>`;
+    }
+
+    // Render daemons table
+    function renderDaemons(daemons) {
+        const container = document.getElementById('daemons-container');
+        const countEl = document.getElementById('daemon-count');
+
+        countEl.textContent = `${daemons.length} daemon${daemons.length !== 1 ? 's' : ''}`;
+
+        if (daemons.length === 0) {
+            container.innerHTML = `
+                <div class="empty-state">
+                    <span class="icon icon-sleep icon-large"></span>
+                    <p>No Gradle daemons are running</p>
+                    <p class="text-small text-muted mt-2">Daemons will appear here when you run Gradle tasks</p>
+                </div>
+            `;
+            return;
+        }
+
+        const table = `
+            <table>
+                <thead>
+                    <tr>
+                        <th>PID</th>
+                        <th>Status</th>
+                        <th>Gradle Version</th>
+                        <th>Last Activity</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${daemons.map(daemon => `
+                        <tr>
+                            <td><code>${daemon.pid}</code></td>
+                            <td>
+                                <span class="badge ${getStatusBadgeClass(daemon.status)}">
+                                    ${daemon.status}
+                                </span>
+                            </td>
+                            <td>${daemon.gradle_version || '—'}</td>
+                            <td class="text-small text-muted">
+                                ${daemon.last_activity ? formatTime(daemon.last_activity) : '—'}
+                            </td>
+                            <td>
+                                <button class="btn btn-secondary btn-sm" onclick="viewLogs('${daemon.pid}')">
+                                    <span class="icon icon-logs"></span> Logs
+                                </button>
+                                <button class="btn btn-danger btn-sm" onclick="stopDaemon('${daemon.pid}')">
+                                    <span class="icon icon-stop"></span> Stop
+                                </button>
+                            </td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            </table>
+        `;
+
+        container.innerHTML = table;
+    }
+
+    // Get badge class based on daemon status
+    function getStatusBadgeClass(status) {
+        const statusLower = status.toLowerCase();
+        if (statusLower === 'idle') return 'badge-idle';
+        if (statusLower === 'busy') return 'badge-busy';
+        if (statusLower === 'stopped') return 'badge-stopped';
+        return '';
+    }
+
+    // Format timestamp
+    function formatTime(isoString) {
+        try {
+            const date = new Date(isoString);
+            return date.toLocaleTimeString();
+        } catch {
+            return isoString;
+        }
+    }
+
+    // Stop a specific daemon
+    async function stopDaemon(pid) {
+        if (!confirm(`Stop daemon with PID ${pid}?`)) return;
+
+        try {
+            const response = await fetch(`/api/daemons/${pid}/stop`, { method: 'POST' });
+            const result = await response.json();
+
+            if (result.success) {
+                alert(`Daemon ${pid} stopped successfully`);
+            } else {
+                alert(`Failed to stop daemon: ${result.error || 'Unknown error'}`);
+            }
+        } catch (error) {
+            console.error('Failed to stop daemon:', error);
+            alert('Failed to stop daemon');
+        }
+    }
+
+    // Stop all daemons
+    async function stopAllDaemons() {
+        if (!confirm('Stop all Gradle daemons?')) return;
+
+        const btn = document.getElementById('stop-all-btn');
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner"></span> Stopping...';
+
+        try {
+            const response = await fetch('/api/daemons/stop', { method: 'POST' });
+            const result = await response.json();
+
+            if (result.success) {
+                alert('All daemons stopped successfully');
+            } else {
+                alert(`Failed to stop daemons: ${result.error || 'Unknown error'}`);
+            }
+        } catch (error) {
+            console.error('Failed to stop daemons:', error);
+            alert('Failed to stop daemons');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = 'Stop All Daemons';
+        }
+    }
+
+    // View logs for a daemon - all build output goes to 'gradle' logs
+    function viewLogs() {
+        window.location.href = `/logs/gradle`;
+    }
+
+    // Initialize - request initial data
+    document.addEventListener('DOMContentLoaded', () => {
+        // Initial data will be sent on connect event
+        updateStatus('Connecting...', 'icon-loading');
+    });
+</script>
+{% endblock %}

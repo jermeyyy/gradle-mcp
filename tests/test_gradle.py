@@ -116,3 +116,194 @@ class TestGradleWrapperEnvConfig:
         wrapper._validate_gradle_args([
             "--tests=com.example.FirstTest,com.example.SecondTest"
         ], tasks=[":module:test"])
+
+
+class TestGradlePropertiesReading:
+    """Test suite for Gradle properties reading."""
+
+    def test_read_gradle_properties(self, tmp_path):
+        """Test reading gradle.properties file."""
+        # Create gradle.properties with test content
+        props_file = tmp_path / "gradle.properties"
+        props_file.write_text("org.gradle.jvmargs=-Xmx2g\norg.gradle.daemon=true\n")
+        
+        # Create a fake gradlew script to pass initialization
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        # Create GradleWrapper and verify properties are read
+        wrapper = GradleWrapper(str(tmp_path))
+        props = wrapper.gradle_properties
+        
+        assert props.get("org.gradle.jvmargs") == "-Xmx2g"
+        assert props.get("org.gradle.daemon") == "true"
+
+    def test_read_gradle_properties_with_comments(self, tmp_path):
+        """Test that comments are ignored."""
+        # Create file with # comments
+        props_file = tmp_path / "gradle.properties"
+        props_file.write_text(
+            "# This is a comment\n"
+            "org.gradle.jvmargs=-Xmx2g\n"
+            "# Another comment\n"
+            "org.gradle.daemon=true\n"
+            "  # Comment with leading spaces\n"
+        )
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        # Verify only key=value pairs are parsed
+        wrapper = GradleWrapper(str(tmp_path))
+        props = wrapper.gradle_properties
+        
+        assert len(props) == 2
+        assert props.get("org.gradle.jvmargs") == "-Xmx2g"
+        assert props.get("org.gradle.daemon") == "true"
+
+    def test_read_gradle_properties_missing_file(self, tmp_path):
+        """Test behavior when gradle.properties doesn't exist."""
+        # Create a fake gradlew script but no gradle.properties
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        # Create GradleWrapper with no gradle.properties
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        # Verify empty dict is returned
+        props = wrapper.gradle_properties
+        assert props == {}
+
+    def test_read_wrapper_properties(self, tmp_path):
+        """Test reading gradle-wrapper.properties."""
+        # Create gradle/wrapper/gradle-wrapper.properties
+        wrapper_dir = tmp_path / "gradle" / "wrapper"
+        wrapper_dir.mkdir(parents=True)
+        wrapper_props = wrapper_dir / "gradle-wrapper.properties"
+        wrapper_props.write_text(
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.5-bin.zip\n"
+            "distributionBase=GRADLE_USER_HOME\n"
+        )
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        # Verify distributionUrl is read
+        wrapper = GradleWrapper(str(tmp_path))
+        props = wrapper.wrapper_properties
+        
+        assert "distributionUrl" in props
+        assert "gradle-8.5-bin.zip" in props["distributionUrl"]
+        assert props.get("distributionBase") == "GRADLE_USER_HOME"
+
+    def test_read_wrapper_properties_missing_file(self, tmp_path):
+        """Test behavior when wrapper properties doesn't exist."""
+        # Create a fake gradlew script but no wrapper properties
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        # Verify empty dict is returned
+        props = wrapper.wrapper_properties
+        assert props == {}
+
+
+class TestEnvironmentHandling:
+    """Test suite for environment variable handling."""
+
+    def test_build_execution_environment_includes_gradle_opts(self, tmp_path):
+        """Test that JVM args from gradle.properties are added to GRADLE_OPTS."""
+        # Create gradle.properties with org.gradle.jvmargs
+        props_file = tmp_path / "gradle.properties"
+        props_file.write_text("org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m\n")
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        # Clear GRADLE_OPTS if present
+        import os
+        original_opts = os.environ.pop("GRADLE_OPTS", None)
+        
+        try:
+            # Call _build_execution_environment()
+            env = wrapper._build_execution_environment()
+            
+            # Verify GRADLE_OPTS includes the jvm args
+            assert "GRADLE_OPTS" in env
+            assert "-Xmx2g" in env["GRADLE_OPTS"]
+            assert "-XX:MaxMetaspaceSize=512m" in env["GRADLE_OPTS"]
+        finally:
+            # Restore original
+            if original_opts:
+                os.environ["GRADLE_OPTS"] = original_opts
+
+    def test_build_execution_environment_merges_existing_opts(self, tmp_path, monkeypatch):
+        """Test that existing GRADLE_OPTS are preserved and merged."""
+        # Set GRADLE_OPTS in environment
+        monkeypatch.setenv("GRADLE_OPTS", "-Xms512m")
+        
+        # Create gradle.properties with jvm args
+        props_file = tmp_path / "gradle.properties"
+        props_file.write_text("org.gradle.jvmargs=-Xmx2g\n")
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        env = wrapper._build_execution_environment()
+        
+        # Verify both are in final GRADLE_OPTS
+        assert "-Xms512m" in env["GRADLE_OPTS"]
+        assert "-Xmx2g" in env["GRADLE_OPTS"]
+
+    def test_build_execution_environment_sets_gradle_user_home(self, tmp_path, monkeypatch):
+        """Test that GRADLE_USER_HOME is set if not present."""
+        # Ensure GRADLE_USER_HOME not in env
+        monkeypatch.delenv("GRADLE_USER_HOME", raising=False)
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        # Call _build_execution_environment()
+        env = wrapper._build_execution_environment()
+        
+        # Verify GRADLE_USER_HOME is set
+        assert "GRADLE_USER_HOME" in env
+        assert ".gradle" in env["GRADLE_USER_HOME"]
+
+    def test_build_execution_environment_preserves_gradle_user_home(self, tmp_path, monkeypatch):
+        """Test that existing GRADLE_USER_HOME is preserved."""
+        # Set custom GRADLE_USER_HOME
+        custom_home = "/custom/gradle/home"
+        monkeypatch.setenv("GRADLE_USER_HOME", custom_home)
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        # Call _build_execution_environment()
+        env = wrapper._build_execution_environment()
+        
+        # Verify original value is preserved
+        assert env["GRADLE_USER_HOME"] == custom_home

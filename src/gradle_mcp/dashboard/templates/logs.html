@@ -1,0 +1,271 @@
+{% extends "base.html" %}
+
+{% block title %}Build Output{% endblock %}
+
+{% block extra_styles %}
+<style>
+    .log-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 20px;
+    }
+
+    .log-controls {
+        display: flex;
+        align-items: center;
+        gap: 15px;
+    }
+
+    .log-controls label {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        user-select: none;
+    }
+
+    .log-controls input[type="checkbox"] {
+        width: 16px;
+        height: 16px;
+        cursor: pointer;
+    }
+
+    .log-container {
+        background-color: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        padding: 15px;
+        max-height: calc(100vh - 250px);
+        overflow-y: auto;
+        font-family: 'SF Mono', 'Monaco', 'Inconsolata', 'Fira Code', monospace;
+        font-size: 0.85rem;
+        line-height: 1.5;
+    }
+
+    .log-entry {
+        display: flex;
+        padding: 4px 0;
+        border-bottom: 1px solid rgba(60, 60, 60, 0.5);
+    }
+
+    .log-entry:last-child {
+        border-bottom: none;
+    }
+
+    .log-timestamp {
+        color: var(--text-muted);
+        margin-right: 12px;
+        flex-shrink: 0;
+        min-width: 85px;
+    }
+
+    .log-level {
+        margin-right: 12px;
+        flex-shrink: 0;
+        min-width: 50px;
+        font-weight: 500;
+    }
+
+    .log-level-debug {
+        color: var(--text-muted);
+    }
+
+    .log-level-info {
+        color: var(--accent-blue);
+    }
+
+    .log-level-warn {
+        color: var(--accent-yellow);
+    }
+
+    .log-level-error {
+        color: var(--accent-red);
+    }
+
+    .log-message {
+        color: var(--text-primary);
+        word-break: break-word;
+    }
+
+    .log-empty {
+        text-align: center;
+        padding: 40px 20px;
+        color: var(--text-muted);
+    }
+
+    .back-link {
+        color: var(--accent-blue);
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+    }
+
+    .back-link:hover {
+        text-decoration: underline;
+    }
+
+    .clear-btn {
+        margin-left: 15px;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<header>
+    <div class="container">
+        <h1><span class="icon icon-logs"></span> Gradle Build Output</h1>
+        <div>
+            <button class="btn btn-secondary" onclick="clearLogs()">Clear Logs</button>
+            <a href="/" class="back-link btn btn-secondary" style="margin-left: 10px;">← Back to Dashboard</a>
+        </div>
+    </div>
+</header>
+
+<div class="container">
+    <div class="card">
+        <div class="card-header">
+            <h2>Log Entries</h2>
+            <div class="log-controls">
+                <label>
+                    <input type="checkbox" id="auto-scroll" checked>
+                    Auto-scroll
+                </label>
+                <span class="text-small text-muted" id="log-count">0 entries</span>
+            </div>
+        </div>
+        <div class="card-body">
+            <div class="log-container" id="log-container">
+                <div class="log-empty">
+                    <p><span class="icon icon-loading"></span> Loading logs...</p>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    // Socket.IO connection
+    const socket = io();
+    let logs = [];
+
+    // Connection handlers
+    socket.on('connect', () => {
+        console.log('WebSocket connected');
+        socket.emit('request_logs');
+    });
+
+    // Handle full logs update
+    socket.on('logs_update', (data) => {
+        logs = data;
+        renderLogs(logs);
+    });
+
+    // Handle new individual log entry (real-time)
+    socket.on('new_log', (entry) => {
+        logs.push(entry);
+        // Keep only last 500 logs
+        if (logs.length > 500) {
+            logs = logs.slice(-500);
+        }
+        appendLog(entry);
+    });
+
+    // Handle logs cleared
+    socket.on('logs_cleared', () => {
+        logs = [];
+        renderLogs(logs);
+    });
+
+    // Clear logs
+    async function clearLogs() {
+        if (!confirm('Clear all build logs?')) return;
+        try {
+            await fetch('/api/logs/gradle/clear', { method: 'POST' });
+        } catch (error) {
+            console.error('Failed to clear logs:', error);
+        }
+    }
+
+    // Append a single log entry (for real-time updates)
+    function appendLog(log) {
+        const container = document.getElementById('log-container');
+        const countEl = document.getElementById('log-count');
+        const autoScroll = document.getElementById('auto-scroll').checked;
+
+        countEl.textContent = `${logs.length} entries`;
+
+        // Remove empty state if present
+        const emptyState = container.querySelector('.log-empty');
+        if (emptyState) {
+            container.innerHTML = '';
+        }
+
+        const logDiv = document.createElement('div');
+        logDiv.className = 'log-entry';
+        logDiv.innerHTML = `
+            <span class="log-timestamp">${formatTimestamp(log.timestamp)}</span>
+            <span class="log-level log-level-${log.level.toLowerCase()}">${log.level}</span>
+            <span class="log-message">${escapeHtml(log.message)}</span>
+        `;
+        container.appendChild(logDiv);
+
+        if (autoScroll) {
+            container.scrollTop = container.scrollHeight;
+        }
+    }
+
+    // Render all log entries
+    function renderLogs(logs) {
+        const container = document.getElementById('log-container');
+        const countEl = document.getElementById('log-count');
+        const autoScroll = document.getElementById('auto-scroll').checked;
+
+        countEl.textContent = `${logs.length} entries`;
+
+        if (logs.length === 0) {
+            container.innerHTML = `
+                <div class="log-empty">
+                    <p><span class="icon icon-empty"></span> No logs available</p>
+                    <p class="text-small mt-2">Logs will appear here as the daemon processes tasks</p>
+                </div>
+            `;
+            return;
+        }
+
+        const html = logs.map(log => `
+            <div class="log-entry">
+                <span class="log-timestamp">${formatTimestamp(log.timestamp)}</span>
+                <span class="log-level log-level-${log.level.toLowerCase()}">${log.level}</span>
+                <span class="log-message">${escapeHtml(log.message)}</span>
+            </div>
+        `).join('');
+
+        container.innerHTML = html;
+
+        if (autoScroll) {
+            container.scrollTop = container.scrollHeight;
+        }
+    }
+
+    // Format ISO timestamp to time only
+    function formatTimestamp(isoString) {
+        try {
+            const date = new Date(isoString);
+            return date.toLocaleTimeString();
+        } catch {
+            return isoString;
+        }
+    }
+
+    // Escape HTML to prevent XSS
+    function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+</script>
+{% endblock %}
