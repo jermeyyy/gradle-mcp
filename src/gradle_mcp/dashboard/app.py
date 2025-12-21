@@ -37,8 +37,15 @@ def emit_log(log_entry: dict) -> None:
 def emit_builds_changed() -> None:
     """Notify clients that active builds have changed."""
     if _socketio:
+        # Get builds immediately to capture current state
         builds = log_store.get_active_builds()
-        _socketio.emit("builds_update", builds, namespace="/")
+        
+        # Emit from a background thread to ensure it works from async context
+        def do_emit():
+            if _socketio:
+                _socketio.emit("builds_update", builds, namespace="/")
+        
+        threading.Thread(target=do_emit, daemon=True).start()
 
 
 def emit_daemons_changed() -> None:
