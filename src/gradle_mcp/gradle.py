@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import BaseModel
+
 if TYPE_CHECKING:
     from fastmcp import Context
     from gradle_mcp.dashboard.daemon_monitor import DaemonMonitor
@@ -72,6 +74,30 @@ class GroupedTasks:
 
     group: str
     tasks: list[TaskWithDescription] | list[str]
+
+
+class CompilationError(BaseModel):
+    """A single compilation error."""
+
+    file: str  # Full path without file:// prefix
+    line: int
+    column: int | None
+    message: str
+
+
+class FailedTask(BaseModel):
+    """Information about a failed task."""
+
+    name: str  # e.g., ":composeApp:compileTestKotlinIosArm64"
+    reason: str  # e.g., "Compilation finished with errors"
+
+
+class ErrorInfo(BaseModel):
+    """Structured error information."""
+
+    summary: str  # e.g., "Build failed: 2 tasks failed with 12 compilation errors"
+    failed_tasks: list[FailedTask]  # List of failed tasks
+    compilation_errors: list[CompilationError]  # Deduplicated, first occurrence only
 
 
 def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
@@ -528,6 +554,175 @@ class GradleWrapper:
             # Last resort: include last 50 lines
             return "\n".join(error_lines[-50:]) if len(error_lines) > 50 else combined_output
 
+    def _parse_compilation_errors(self, output: str) -> list[CompilationError]:
+        """Parse compilation errors from Gradle output.
+
+        Extracts errors from lines starting with `e:` or `E:`.
+        Removes `file://` prefix from paths and deduplicates by
+        (file, line, column, message) tuple.
+
+        Args:
+            output: Combined stdout/stderr from Gradle.
+
+        Returns:
+            List of unique CompilationError objects.
+        """
+        errors: list[CompilationError] = []
+        seen: set[tuple[str, int, int | None, str]] = set()
+
+        # Pattern: e: file://path:line:column message
+        # or: e: path:line:column message
+        # Column is optional in some error formats
+        error_pattern = re.compile(
+            r"^[eE]:\s*(?:file://)?(.+?):(\d+):(\d+)?\s*(.+)$"
+        )
+
+        for line in output.split("\n"):
+            line = line.strip()
+            if not line.startswith(("e:", "E:")):
+                continue
+
+            match = error_pattern.match(line)
+            if match:
+                file_path = match.group(1)
+                line_num = int(match.group(2))
+                column = int(match.group(3)) if match.group(3) else None
+                message = match.group(4).strip()
+
+                # Deduplicate by (file, line, column, message)
+                key = (file_path, line_num, column, message)
+                if key not in seen:
+                    seen.add(key)
+                    errors.append(
+                        CompilationError(
+                            file=file_path,
+                            line=line_num,
+                            column=column,
+                            message=message,
+                        )
+                    )
+
+        return errors
+
+    def _parse_failed_tasks(self, output: str) -> list[FailedTask]:
+        """Parse failed tasks from Gradle output.
+
+        Extracts task names from lines like `> Task :app:build FAILED`.
+
+        Args:
+            output: Combined stdout/stderr from Gradle.
+
+        Returns:
+            List of FailedTask objects.
+        """
+        failed_tasks: list[FailedTask] = []
+        seen_tasks: set[str] = set()
+
+        # Pattern: > Task :project:taskName FAILED
+        task_pattern = re.compile(r"^>\s*Task\s+(:\S+)\s+FAILED")
+
+        for line in output.split("\n"):
+            line = line.strip()
+            match = task_pattern.match(line)
+            if match:
+                task_name = match.group(1)
+                if task_name not in seen_tasks:
+                    seen_tasks.add(task_name)
+                    # Default reason; could be enhanced to parse "What went wrong" section
+                    failed_tasks.append(
+                        FailedTask(
+                            name=task_name,
+                            reason="Compilation finished with errors",
+                        )
+                    )
+
+        return failed_tasks
+
+    def _generate_error_summary(
+        self,
+        failed_tasks: list[FailedTask],
+        compilation_errors: list[CompilationError],
+    ) -> str:
+        """Generate a concise error summary.
+
+        Args:
+            failed_tasks: List of failed tasks.
+            compilation_errors: List of compilation errors.
+
+        Returns:
+            Summary string like "Build failed: 2 tasks failed with 12 compilation errors in 1 file".
+        """
+        task_count = len(failed_tasks)
+        error_count = len(compilation_errors)
+
+        # Count unique files
+        unique_files = {e.file for e in compilation_errors}
+        file_count = len(unique_files)
+
+        parts = ["Build failed:"]
+
+        if task_count > 0:
+            parts.append(f"{task_count} task{'s' if task_count != 1 else ''} failed")
+
+        if error_count > 0:
+            error_part = f"{error_count} compilation error{'s' if error_count != 1 else ''}"
+            if file_count > 0:
+                error_part += f" in {file_count} file{'s' if file_count != 1 else ''}"
+            if task_count > 0:
+                parts.append(f"with {error_part}")
+            else:
+                parts.append(error_part)
+
+        if task_count == 0 and error_count == 0:
+            return "Build failed"
+
+        return " ".join(parts)
+
+    def _extract_structured_error(
+        self, stdout: str, stderr: str, default_message: str = "Task failed"
+    ) -> ErrorInfo:
+        """Extract structured error information from Gradle output.
+
+        This method parses the Gradle output to extract:
+        - Failed task names
+        - Compilation errors (deduplicated)
+        - A concise summary
+
+        Args:
+            stdout: Standard output from Gradle.
+            stderr: Standard error from Gradle.
+            default_message: Default message if no error markers found.
+
+        Returns:
+            ErrorInfo object with structured error data.
+        """
+        combined_output = (
+            stdout + "\n" + stderr if stdout and stderr else (stdout or stderr or default_message)
+        )
+
+        # Parse failed tasks and compilation errors
+        failed_tasks = self._parse_failed_tasks(combined_output)
+        compilation_errors = self._parse_compilation_errors(combined_output)
+
+        # Generate summary
+        summary = self._generate_error_summary(failed_tasks, compilation_errors)
+
+        # If no specific errors found, include a generic message
+        if not failed_tasks and not compilation_errors:
+            # Fall back to extracting key error info from raw output
+            raw_error = self._extract_error_message(stdout, stderr, default_message)
+            # Create a simplified summary from the raw error
+            if "BUILD FAILED" in raw_error:
+                summary = "Build failed"
+            else:
+                summary = default_message
+
+        return ErrorInfo(
+            summary=summary,
+            failed_tasks=failed_tasks,
+            compilation_errors=compilation_errors,
+        )
+
     def list_projects(self) -> list[GradleProject]:
         """List all Gradle projects in the workspace.
 
@@ -833,16 +1028,16 @@ class GradleWrapper:
                         pass
                 return {"success": True, "error": None}
             else:
-                # Extract comprehensive error message using helper method
-                error_message = self._extract_error_message(stdout, stderr, "Task failed")
-                logger.error(f"Task {task_list} failed: {error_message}")
+                # Extract structured error information
+                error_info = self._extract_structured_error(stdout, stderr, "Task failed")
+                logger.error(f"Task {task_list} failed: {error_info.summary}")
                 # End build tracking
                 if build_id and _log_store:
                     try:
                         _log_store.end_build(build_id)
                     except Exception:
                         pass
-                return {"success": False, "error": error_message}
+                return {"success": False, "error": error_info}
 
         except Exception as e:
             # Ensure process cleanup on any exception
@@ -861,7 +1056,15 @@ class GradleWrapper:
                     _log_store.end_build(build_id)
                 except Exception:
                     pass
-            return {"success": False, "error": str(e)}
+            # Return structured error for exceptions
+            return {
+                "success": False,
+                "error": ErrorInfo(
+                    summary=str(e),
+                    failed_tasks=[],
+                    compilation_errors=[],
+                ),
+            }
 
     async def clean(
         self,
@@ -1001,16 +1204,16 @@ class GradleWrapper:
                         pass
                 return {"success": True, "error": None}
             else:
-                # Extract comprehensive error message using helper method
-                error_message = self._extract_error_message(stdout, stderr, "Clean failed")
-                logger.error(f"Clean failed: {error_message}")
+                # Extract structured error information
+                error_info = self._extract_structured_error(stdout, stderr, "Clean failed")
+                logger.error(f"Clean failed: {error_info.summary}")
                 # End build tracking
                 if build_id and _log_store:
                     try:
                         _log_store.end_build(build_id)
                     except Exception:
                         pass
-                return {"success": False, "error": error_message}
+                return {"success": False, "error": error_info}
 
         except Exception as e:
             # Ensure process cleanup on any exception
@@ -1029,7 +1232,15 @@ class GradleWrapper:
                     _log_store.end_build(build_id)
                 except Exception:
                     pass
-            return {"success": False, "error": str(e)}
+            # Return structured error for exceptions
+            return {
+                "success": False,
+                "error": ErrorInfo(
+                    summary=str(e),
+                    failed_tasks=[],
+                    compilation_errors=[],
+                ),
+            }
 
     async def daemon_status(self) -> dict:
         """Get status of Gradle daemons.

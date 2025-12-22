@@ -287,7 +287,7 @@ class DashboardServer:
             import time
             last_daemons = []
             while self._running:
-                time.sleep(3)  # Check every 3 seconds
+                time.sleep(15)  # Check every 15 seconds
                 if not self._running:
                     break
                 try:

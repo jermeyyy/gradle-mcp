@@ -3,7 +3,14 @@
 import pytest
 import os
 from pathlib import Path
-from gradle_mcp.gradle import GradleWrapper, GradleTask, GradleProject
+from gradle_mcp.gradle import (
+    GradleWrapper,
+    GradleTask,
+    GradleProject,
+    CompilationError,
+    FailedTask,
+    ErrorInfo,
+)
 
 
 class TestGradleWrapper:
@@ -307,3 +314,207 @@ class TestEnvironmentHandling:
         
         # Verify original value is preserved
         assert env["GRADLE_USER_HOME"] == custom_home
+
+
+class TestErrorParsing:
+    """Test suite for error parsing methods."""
+
+    def test_parse_compilation_errors_basic(self):
+        """Test parsing basic compilation errors."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        output = """
+> Task :composeApp:compileKotlin FAILED
+e: file:///Users/test/project/src/Main.kt:45:49 Argument type mismatch: actual type is 'String', but 'Int' was expected.
+e: file:///Users/test/project/src/Main.kt:45:61 No value passed for parameter 'count'.
+        """
+        errors = wrapper._parse_compilation_errors(output)
+        
+        assert len(errors) == 2
+        assert errors[0].file == "/Users/test/project/src/Main.kt"
+        assert errors[0].line == 45
+        assert errors[0].column == 49
+        assert "Argument type mismatch" in errors[0].message
+        
+        assert errors[1].line == 45
+        assert errors[1].column == 61
+        assert "No value passed" in errors[1].message
+
+    def test_parse_compilation_errors_without_file_prefix(self):
+        """Test parsing errors without file:// prefix."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        output = "e: /Users/test/src/File.kt:10:5 Unresolved reference: foo"
+        errors = wrapper._parse_compilation_errors(output)
+        
+        assert len(errors) == 1
+        assert errors[0].file == "/Users/test/src/File.kt"
+        assert errors[0].line == 10
+        assert errors[0].column == 5
+        assert "Unresolved reference" in errors[0].message
+
+    def test_parse_compilation_errors_deduplication(self):
+        """Test that duplicate errors are removed."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        # Simulating same error appearing from multiple targets (iOS Arm64 and iOS Simulator)
+        output = """
+e: file:///Users/test/project/src/Test.kt:10:5 Error message
+e: file:///Users/test/project/src/Test.kt:10:5 Error message
+e: file:///Users/test/project/src/Test.kt:20:10 Different error
+        """
+        errors = wrapper._parse_compilation_errors(output)
+        
+        # Should have only 2 unique errors
+        assert len(errors) == 2
+        assert errors[0].line == 10
+        assert errors[1].line == 20
+
+    def test_parse_compilation_errors_uppercase_e(self):
+        """Test parsing errors with uppercase E:."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        output = "E: /Users/test/src/File.java:15:3 cannot find symbol"
+        errors = wrapper._parse_compilation_errors(output)
+        
+        assert len(errors) == 1
+        assert errors[0].line == 15
+
+    def test_parse_compilation_errors_empty_output(self):
+        """Test parsing with no errors."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        output = """
+> Task :app:build
+BUILD SUCCESSFUL in 5s
+        """
+        errors = wrapper._parse_compilation_errors(output)
+        assert len(errors) == 0
+
+    def test_parse_failed_tasks_basic(self):
+        """Test parsing failed tasks."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        output = """
+> Task :core:compileKotlin UP-TO-DATE
+> Task :app:compileKotlin FAILED
+> Task :lib:compileKotlin FAILED
+        """
+        tasks = wrapper._parse_failed_tasks(output)
+        
+        assert len(tasks) == 2
+        assert tasks[0].name == ":app:compileKotlin"
+        assert tasks[1].name == ":lib:compileKotlin"
+
+    def test_parse_failed_tasks_deduplication(self):
+        """Test that duplicate failed tasks are removed."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        output = """
+> Task :app:compileKotlin FAILED
+> Task :app:compileKotlin FAILED
+        """
+        tasks = wrapper._parse_failed_tasks(output)
+        
+        assert len(tasks) == 1
+
+    def test_parse_failed_tasks_no_failures(self):
+        """Test parsing with no failed tasks."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        output = """
+> Task :app:compileKotlin UP-TO-DATE
+> Task :app:build
+BUILD SUCCESSFUL
+        """
+        tasks = wrapper._parse_failed_tasks(output)
+        assert len(tasks) == 0
+
+    def test_generate_error_summary_with_errors(self):
+        """Test error summary generation."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        
+        failed_tasks = [
+            FailedTask(name=":app:compileKotlin", reason="Compilation errors"),
+            FailedTask(name=":lib:compileKotlin", reason="Compilation errors"),
+        ]
+        compilation_errors = [
+            CompilationError(file="/test/File1.kt", line=10, column=5, message="error1"),
+            CompilationError(file="/test/File1.kt", line=20, column=5, message="error2"),
+            CompilationError(file="/test/File2.kt", line=5, column=1, message="error3"),
+        ]
+        
+        summary = wrapper._generate_error_summary(failed_tasks, compilation_errors)
+        
+        assert "2 tasks failed" in summary
+        assert "3 compilation errors" in summary
+        assert "2 files" in summary
+
+    def test_generate_error_summary_single_task(self):
+        """Test summary with single task."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        
+        failed_tasks = [FailedTask(name=":app:build", reason="failed")]
+        compilation_errors = [
+            CompilationError(file="/test/File.kt", line=10, column=5, message="error"),
+        ]
+        
+        summary = wrapper._generate_error_summary(failed_tasks, compilation_errors)
+        
+        assert "1 task failed" in summary
+        assert "1 compilation error" in summary
+        assert "1 file" in summary
+
+    def test_generate_error_summary_no_errors(self):
+        """Test summary with no compilation errors."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        
+        failed_tasks = [FailedTask(name=":app:build", reason="failed")]
+        compilation_errors = []
+        
+        summary = wrapper._generate_error_summary(failed_tasks, compilation_errors)
+        
+        assert "1 task failed" in summary
+        assert "compilation error" not in summary
+
+    def test_extract_structured_error_full(self):
+        """Test full structured error extraction."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        
+        stdout = """
+> Task :composeApp:compileTestKotlinIosSimulatorArm64 FAILED
+e: file:///Users/test/ProfileContainerTest.kt:45:49 Argument type mismatch: actual type is 'ProfileRepository', but 'String' was expected.
+e: file:///Users/test/ProfileContainerTest.kt:45:61 No value passed for parameter 'repository'.
+
+> Task :composeApp:compileTestKotlinIosArm64 FAILED
+e: file:///Users/test/ProfileContainerTest.kt:45:49 Argument type mismatch: actual type is 'ProfileRepository', but 'String' was expected.
+e: file:///Users/test/ProfileContainerTest.kt:45:61 No value passed for parameter 'repository'.
+        """
+        stderr = "BUILD FAILED in 10s"
+        
+        error_info = wrapper._extract_structured_error(stdout, stderr)
+        
+        assert isinstance(error_info, ErrorInfo)
+        assert "2 tasks failed" in error_info.summary
+        # Errors should be deduplicated
+        assert len(error_info.compilation_errors) == 2
+        assert len(error_info.failed_tasks) == 2
+        
+        # Verify deduplication worked
+        messages = [e.message for e in error_info.compilation_errors]
+        assert "Argument type mismatch" in messages[0]
+        assert "No value passed" in messages[1]
+
+    def test_extract_structured_error_no_compilation_errors(self):
+        """Test structured error with no compilation errors."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        
+        stdout = "> Task :app:test FAILED"
+        stderr = """
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:test'.
+> There were failing tests. See the report at: file:///Users/test/reports/tests/test/index.html
+
+BUILD FAILED in 30s
+        """
+        
+        error_info = wrapper._extract_structured_error(stdout, stderr)
+        
+        assert isinstance(error_info, ErrorInfo)
+        assert len(error_info.failed_tasks) == 1
+        assert len(error_info.compilation_errors) == 0
+        assert "1 task failed" in error_info.summary

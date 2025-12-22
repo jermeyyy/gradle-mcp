@@ -1,6 +1,10 @@
 <div align="center">
 
-# 🐘 Gradle MCP Server
+<p align="center">
+  <img src="art/gradle_logo.png" alt="Gradle" width="150"/>
+</p>
+
+# Gradle MCP Server
 
 **A Model Context Protocol (MCP) server for seamless Gradle integration with AI assistants**
 
@@ -33,7 +37,7 @@
 ### 🔧 Configuration & Diagnostics
 - **Config Inspection** — View JVM args, daemon settings, and Gradle version
 - **Memory Monitoring** — Track daemon memory usage and health
-- **Intelligent Error Parsing** — Extracts relevant error details from complex build failures
+- **Structured Error Output** — LLM-friendly error responses with deduplicated compilation errors and task failure summaries
 
 ---
 
@@ -75,12 +79,6 @@ The logs viewer offers:
 - **Gradle project** with wrapper (`gradlew` / `gradlew.bat`)
 - **MCP-compatible client** (e.g., Claude Desktop, Cursor, VS Code with Copilot)
 
-### Install via pip
-
-```bash
-pip install gradle-mcp
-```
-
 ### Install from Source
 
 ```bash
@@ -105,12 +103,12 @@ pip install -e .
 cd /path/to/your/gradle/project
 
 # Start the MCP server
-gradle-mcp
+uv run gradle-mcp
 ```
 
 The server will:
 1. Auto-detect the Gradle wrapper in the current directory
-2. Start the web dashboard at `http://localhost:3333`
+2. Start the web dashboard at `http://localhost:3333` (or higher if port already occupied)
 3. Begin listening for MCP client connections
 
 ### 2. Configure Your MCP Client
@@ -121,7 +119,13 @@ Add the server to your MCP client configuration. For example, in Claude Desktop'
 {
   "mcpServers": {
     "gradle": {
-      "command": "gradle-mcp",
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/path/to/gradle-mcp/installation",
+        "gradle-mcp"
+      ]
       "env": {
         "GRADLE_PROJECT_ROOT": "/path/to/your/gradle/project"
       }
@@ -159,11 +163,11 @@ Your AI assistant can now execute Gradle commands:
 ```bash
 # Custom project location
 export GRADLE_PROJECT_ROOT=/path/to/project
-gradle-mcp
+uv run gradle-mcp
 
 # Custom wrapper location
 export GRADLE_WRAPPER=/path/to/custom/gradlew
-gradle-mcp
+uv run gradle-mcp
 ```
 
 ---
@@ -200,7 +204,9 @@ Execute one or more Gradle tasks.
 | `task` | `str \| list[str]` | Task(s) to run. Examples: `build`, `:app:build`, `[':core:build', ':app:assemble']` |
 | `args` | `list[str] \| None` | Additional Gradle arguments (e.g., `['--info', '-x', 'test']`) |
 
-**Returns:** Success status and error message if failed
+**Returns:** `TaskResult` with:
+- `success: bool` — Whether the task completed successfully
+- `error: ErrorInfo | None` — Structured error information (see [Structured Error Output](#structured-error-output))
 
 > ⚠️ **Note:** Cleaning tasks are blocked — use the `clean` tool instead.
 
@@ -213,7 +219,9 @@ Clean build artifacts for a project.
 |-----------|------|-------------|
 | `project` | `str \| None` | Project path (e.g., `:app`). Use `None`, `""`, or `:` for root |
 
-**Returns:** Success status and error message if failed
+**Returns:** `TaskResult` with:
+- `success: bool` — Whether clean completed successfully
+- `error: ErrorInfo | None` — Structured error information (see [Structured Error Output](#structured-error-output))
 
 ---
 
@@ -313,14 +321,53 @@ else:
 - **Gradle Wrapper** — Always uses the project's Gradle wrapper for version consistency
 - **Progress Reporting** — Real-time progress via MCP protocol
 
-### Error Handling
+### Structured Error Output
 
-The server provides intelligent error parsing:
+The `run_task` and `clean` tools return structured error information optimized for LLM consumption:
 
-1. **Combines stdout/stderr** — Gradle splits output between streams
-2. **Backward search** — Locates failure markers and traces back to root cause
-3. **Multi-failure support** — Captures all failures from multi-module builds
-4. **Contextual fallback** — Includes surrounding context when specific errors aren't found
+```python
+class ErrorInfo:
+    summary: str                        # e.g., "Build failed: 2 tasks failed with 12 compilation errors in 1 file"
+    failed_tasks: list[FailedTask]      # List of failed task names and reasons
+    compilation_errors: list[CompilationError]  # Deduplicated compilation errors
+
+class CompilationError:
+    file: str      # Full path (without file:// prefix)
+    line: int
+    column: int | None
+    message: str
+
+class FailedTask:
+    name: str      # e.g., ":app:compileKotlin"
+    reason: str    # e.g., "Compilation finished with errors"
+```
+
+**Example response:**
+```json
+{
+  "success": false,
+  "error": {
+    "summary": "Build failed: 2 tasks failed with 2 compilation errors in 1 file",
+    "failed_tasks": [
+      {"name": ":app:compileKotlin", "reason": "Compilation finished with errors"}
+    ],
+    "compilation_errors": [
+      {
+        "file": "/Users/dev/project/src/Main.kt",
+        "line": 45,
+        "column": 49,
+        "message": "Argument type mismatch: actual type is 'String', but 'Int' was expected."
+      }
+    ]
+  }
+}
+```
+
+**Key features:**
+- **Deduplication** — Identical errors from multiple targets (e.g., iOS Arm64 + Simulator) are merged
+- **Clean paths** — `file://` prefix is stripped from file paths
+- **Concise summaries** — Human-readable summary with task/error/file counts
+- **Token efficient** — Structured data instead of raw build output
 
 ---
 

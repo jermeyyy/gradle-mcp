@@ -9,6 +9,9 @@ from pydantic import BaseModel
 from gradle_mcp.dashboard import DaemonMonitor, DashboardServer
 from gradle_mcp.gradle import GradleWrapper
 
+# Re-export error models for external use
+from gradle_mcp.gradle import CompilationError, FailedTask, ErrorInfo  # noqa: F401
+
 # MCP Server instructions for AI agents
 MCP_INSTRUCTIONS = """
 # *gradle-mcp*
@@ -115,7 +118,7 @@ class TaskResult(BaseModel):
     """Result of running a Gradle task."""
 
     success: bool
-    error: str | None = None
+    error: ErrorInfo | None = None
 
 
 class DaemonStatusResult(BaseModel):
@@ -367,7 +370,11 @@ async def run_task(
             await ctx.report_progress(progress=100, total=100)
         return TaskResult(
             success=False,
-            error=str(e),
+            error=ErrorInfo(
+                summary=str(e),
+                failed_tasks=[],
+                compilation_errors=[],
+            ),
         )
 
 
@@ -417,7 +424,11 @@ async def clean(
     except Exception as e:
         return TaskResult(
             success=False,
-            error=str(e),
+            error=ErrorInfo(
+                summary=str(e),
+                failed_tasks=[],
+                compilation_errors=[],
+            ),
         )
 
 
