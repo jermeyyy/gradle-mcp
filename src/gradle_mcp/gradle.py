@@ -1370,3 +1370,92 @@ class GradleWrapper:
             "distribution_url": distribution_url,
             "gradle_version": extract_gradle_version(distribution_url),
         }
+
+    def _parse_jvm_args(self, command_line: str) -> list[str]:
+        """Parse JVM arguments from a command line string.
+
+        Extracts arguments that start with -X, -D, or --add-opens from the
+        process command line.
+
+        Args:
+            command_line: The full command line string from the process.
+
+        Returns:
+            List of JVM argument strings.
+        """
+        jvm_args: list[str] = []
+        if not command_line:
+            return jvm_args
+
+        # Split by whitespace, handling potential null characters
+        parts = command_line.replace("\x00", " ").split()
+
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+            # JVM args typically start with -X (heap, gc options), -D (system props),
+            # or --add-opens (module access)
+            if part.startswith(("-Xmx", "-Xms", "-Xss", "-XX:", "-D", "--add-opens", "--add-exports")):
+                jvm_args.append(part)
+
+        return jvm_args
+
+    def get_daemon_specific_config(self, pid: str) -> dict:
+        """Get configuration specific to a running daemon process.
+
+        Extracts the actual JVM arguments from the running daemon process
+        and combines them with the project configuration.
+
+        Args:
+            pid: Process ID of the running daemon.
+
+        Returns:
+            dict containing:
+            - runtime_jvm_args: list[str] (actual JVM args from the running process)
+            - All fields from get_config()
+        """
+        import platform
+
+        jvm_args: list[str] = []
+
+        if platform.system() == "Darwin":  # macOS
+            try:
+                result = subprocess.run(
+                    ["ps", "-p", pid, "-o", "command="],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if result.returncode == 0:
+                    jvm_args = self._parse_jvm_args(result.stdout)
+            except (subprocess.TimeoutExpired, subprocess.SubprocessError):
+                pass
+        elif platform.system() == "Linux":
+            try:
+                with open(f"/proc/{pid}/cmdline", "r") as f:
+                    cmdline = f.read()
+                    jvm_args = self._parse_jvm_args(cmdline)
+            except (FileNotFoundError, PermissionError, OSError):
+                pass
+        elif platform.system() == "Windows":
+            # Windows: use wmic to get command line
+            try:
+                result = subprocess.run(
+                    ["wmic", "process", "where", f"ProcessId={pid}", "get", "CommandLine"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if result.returncode == 0:
+                    # Skip header line
+                    lines = result.stdout.strip().split("\n")
+                    if len(lines) > 1:
+                        jvm_args = self._parse_jvm_args(lines[1])
+            except (subprocess.TimeoutExpired, subprocess.SubprocessError):
+                pass
+
+        return {
+            "runtime_jvm_args": jvm_args,
+            **self.get_config()
+        }

@@ -1,0 +1,706 @@
+{% extends "base.html" %}
+
+{% block title %}Daemon {{ daemon_pid }} - Gradle MCP Dashboard{% endblock %}
+
+{% block extra_styles %}
+<style>
+    /* Configuration table */
+    .config-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-bottom: 20px;
+    }
+
+    .config-table th,
+    .config-table td {
+        text-align: left;
+        padding: 12px 15px;
+        border-bottom: 1px solid var(--border-color);
+    }
+
+    .config-table th {
+        background-color: var(--bg-tertiary);
+        color: var(--text-secondary);
+        font-weight: 500;
+        font-size: 0.85rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+    }
+
+    .config-table td {
+        color: var(--text-primary);
+        font-size: 0.95rem;
+    }
+
+    .config-table td.enabled {
+        color: var(--accent-green);
+    }
+
+    .config-table td.disabled {
+        color: var(--text-muted);
+    }
+
+    .config-table tr:last-child td {
+        border-bottom: none;
+    }
+
+    .config-table tr:hover td {
+        background-color: var(--bg-hover);
+    }
+
+    /* JVM arguments box */
+    .jvm-section {
+        margin-top: 15px;
+        padding-top: 15px;
+        border-top: 1px solid var(--border-color);
+    }
+
+    .jvm-label {
+        font-size: 0.85rem;
+        color: var(--text-secondary);
+        font-weight: 500;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 10px;
+    }
+
+    .jvm-args-box {
+        background-color: var(--bg-tertiary);
+        border-radius: 4px;
+        padding: 12px 15px;
+        font-family: 'SF Mono', 'Monaco', 'Inconsolata', 'Fira Code', monospace;
+        font-size: 0.85rem;
+        color: var(--accent-green);
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-all;
+        line-height: 1.5;
+    }
+
+    .jvm-args-box.empty {
+        color: var(--text-muted);
+        font-style: italic;
+    }
+
+    /* Toast notifications */
+    .toast-container {
+        position: fixed;
+        bottom: 24px;
+        right: 24px;
+        z-index: 1000;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+    }
+
+    .toast {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 14px 20px;
+        background-color: var(--bg-secondary);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+        animation: slideIn 0.3s ease-out;
+        max-width: 400px;
+    }
+
+    .toast.success { border-left: 4px solid var(--accent-green); }
+    .toast.error { border-left: 4px solid var(--accent-red); }
+    .toast.warning { border-left: 4px solid var(--accent-yellow); }
+
+    .toast-content { flex: 1; }
+    .toast-title { font-weight: 500; color: var(--text-primary); margin-bottom: 2px; }
+    .toast-message { font-size: 0.85rem; color: var(--text-secondary); }
+
+    .toast-close {
+        background: none;
+        border: none;
+        color: var(--text-muted);
+        cursor: pointer;
+        padding: 4px;
+        font-size: 1.2rem;
+        line-height: 1;
+    }
+    .toast-close:hover { color: var(--text-primary); }
+
+    @keyframes slideIn {
+        from { transform: translateX(100%); opacity: 0; }
+        to { transform: translateX(0); opacity: 1; }
+    }
+
+    @keyframes slideOut {
+        from { transform: translateX(0); opacity: 1; }
+        to { transform: translateX(100%); opacity: 0; }
+    }
+
+    /* Confirmation modal */
+    .modal-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background-color: rgba(0, 0, 0, 0.6);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 1001;
+    }
+
+    .modal {
+        background-color: var(--bg-secondary);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        padding: 24px;
+        max-width: 400px;
+        width: 90%;
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+    }
+
+    .modal-icon {
+        display: block;
+        width: 48px;
+        height: 48px;
+        margin: 0 auto 16px;
+    }
+
+    .modal h3 {
+        font-size: 1.1rem;
+        font-weight: 500;
+        color: var(--text-primary);
+        margin-bottom: 10px;
+        text-align: center;
+    }
+
+    .modal p {
+        color: var(--text-secondary);
+        font-size: 0.9rem;
+        text-align: center;
+        margin-bottom: 24px;
+    }
+
+    .modal-actions {
+        display: flex;
+        justify-content: center;
+        gap: 12px;
+    }
+
+    /* Loading state */
+    .loading-state {
+        text-align: center;
+        padding: 60px 20px;
+        color: var(--text-muted);
+    }
+
+    .loading-state .spinner {
+        width: 32px;
+        height: 32px;
+        margin: 0 auto 15px;
+    }
+
+    /* Error state */
+    .error-state {
+        text-align: center;
+        padding: 40px 20px;
+    }
+
+    .error-state .icon-warning {
+        width: 48px;
+        height: 48px;
+        margin-bottom: 15px;
+    }
+
+    .error-state h3 {
+        color: var(--accent-red);
+        margin-bottom: 10px;
+    }
+
+    .error-state p {
+        color: var(--text-secondary);
+        margin-bottom: 8px;
+    }
+
+    .error-actions {
+        margin-top: 20px;
+        display: flex;
+        justify-content: center;
+        gap: 12px;
+    }
+
+    /* Button loading state */
+    .btn.loading {
+        position: relative;
+        color: transparent !important;
+        pointer-events: none;
+    }
+
+    .btn.loading::after {
+        content: '';
+        position: absolute;
+        width: 16px;
+        height: 16px;
+        border: 2px solid rgba(255, 255, 255, 0.3);
+        border-top-color: white;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+    }
+
+    /* Responsive */
+    @media (max-width: 768px) {
+        .config-grid {
+            grid-template-columns: repeat(2, 1fr);
+        }
+    }
+
+    @media (max-width: 480px) {
+        .config-grid {
+            grid-template-columns: 1fr;
+        }
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<header>
+    <div class="container">
+        <h1><span class="icon icon-daemon"></span> Daemon <code>{{ daemon_pid }}</code></h1>
+        <div>
+            <span id="status-indicator" class="text-small text-muted" style="margin-right: 15px;">
+                <span class="spinner"></span> Loading...
+            </span>
+            <button class="btn btn-danger" id="stop-daemon-btn" onclick="confirmStopDaemon()">
+                Stop Daemon
+            </button>
+            <a href="/" class="btn btn-secondary" style="margin-left: 10px;">← Back to Dashboard</a>
+        </div>
+    </div>
+</header>
+
+<div class="container">
+    <div id="content-area">
+        <div class="card">
+            <div class="card-body">
+                <div class="loading-state">
+                    <div class="spinner"></div>
+                    <p>Loading daemon details...</p>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Toast container -->
+<div id="toast-container" class="toast-container"></div>
+
+<!-- Modal container -->
+<div id="modal-container"></div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    const DAEMON_PID = "{{ daemon_pid }}";
+    let initialLoadComplete = false;
+    let currentDaemonData = null;
+    let currentConfigData = null;
+
+    // Socket.IO connection
+    const socket = io();
+
+    // Connection status
+    socket.on('connect', () => {
+        updateStatus('Connected', 'icon-check');
+        console.log('WebSocket connected');
+        // Request initial data
+        loadDaemonDetails();
+    });
+
+    socket.on('disconnect', () => {
+        updateStatus('Disconnected', 'icon-warning');
+        console.log('WebSocket disconnected');
+    });
+
+    // Handle daemon updates from server
+    socket.on('daemons_update', (daemons) => {
+        const daemon = daemons.find(d => d.pid === DAEMON_PID);
+        if (daemon) {
+            currentDaemonData = daemon;
+            if (initialLoadComplete) {
+                updateDaemonStatus(daemon);
+            }
+        } else if (initialLoadComplete) {
+            // Daemon no longer exists
+            showNotFoundError();
+        }
+        updateStatus('Live', 'icon-check');
+    });
+
+    // Handle active builds updates from server
+    socket.on('builds_update', (builds) => {
+        if (initialLoadComplete) {
+            updateBuildsSection(builds);
+        }
+        updateStatus('Live', 'icon-check');
+    });
+
+    // Handle daemon change notification
+    socket.on('daemons_changed', () => {
+        socket.emit('request_daemons');
+    });
+
+    // ===== Toast Notifications =====
+    function showToast(type, title, message, duration = 5000) {
+        const container = document.getElementById('toast-container');
+        const toast = document.createElement('div');
+        toast.className = `toast ${type}`;
+        
+        toast.innerHTML = `
+            <span class="icon icon-${type === 'success' ? 'check' : 'warning'}"></span>
+            <div class="toast-content">
+                <div class="toast-title">${escapeHtml(title)}</div>
+                ${message ? `<div class="toast-message">${escapeHtml(message)}</div>` : ''}
+            </div>
+            <button class="toast-close" onclick="this.parentElement.remove()">×</button>
+        `;
+        
+        container.appendChild(toast);
+        
+        setTimeout(() => {
+            if (toast.parentElement) {
+                toast.style.animation = 'slideOut 0.3s ease-out forwards';
+                setTimeout(() => toast.remove(), 300);
+            }
+        }, duration);
+    }
+
+    // ===== Confirmation Modal =====
+    function showConfirmModal(title, message, onConfirm, onCancel) {
+        const container = document.getElementById('modal-container');
+        
+        container.innerHTML = `
+            <div class="modal-overlay" id="modal-overlay">
+                <div class="modal">
+                    <span class="modal-icon icon icon-warning"></span>
+                    <h3>${escapeHtml(title)}</h3>
+                    <p>${escapeHtml(message)}</p>
+                    <div class="modal-actions">
+                        <button class="btn btn-secondary" id="modal-cancel">Cancel</button>
+                        <button class="btn btn-danger" id="modal-confirm">Stop Daemon</button>
+                    </div>
+                </div>
+            </div>
+        `;
+        
+        document.getElementById('modal-cancel').onclick = () => {
+            container.innerHTML = '';
+            if (onCancel) onCancel();
+        };
+        
+        document.getElementById('modal-confirm').onclick = () => {
+            container.innerHTML = '';
+            if (onConfirm) onConfirm();
+        };
+        
+        document.getElementById('modal-overlay').onclick = (e) => {
+            if (e.target.id === 'modal-overlay') {
+                container.innerHTML = '';
+                if (onCancel) onCancel();
+            }
+        };
+    }
+
+    // ===== Utility Functions =====
+    function escapeHtml(text) {
+        if (!text) return '';
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+
+    function formatTime(isoString) {
+        if (!isoString) return '—';
+        try {
+            const date = new Date(isoString);
+            if (isNaN(date.getTime())) return isoString;
+            return date.toLocaleTimeString();
+        } catch {
+            return isoString || '—';
+        }
+    }
+
+    function getStatusBadgeClass(status) {
+        if (!status) return '';
+        const s = status.toLowerCase();
+        if (s === 'idle') return 'badge-idle';
+        if (s === 'busy' || s === 'building') return 'badge-busy';
+        if (s === 'stopped') return 'badge-stopped';
+        return '';
+    }
+
+    function updateStatus(text, iconClass) {
+        const statusIndicator = document.getElementById('status-indicator');
+        const now = new Date().toLocaleTimeString();
+        statusIndicator.innerHTML = `<span class="icon ${iconClass}"></span> ${text} (${now})`;
+    }
+
+    // ===== Data Loading =====
+    async function loadDaemonDetails() {
+        try {
+            const response = await fetch(`/api/daemons/${DAEMON_PID}/details`);
+            
+            if (!response.ok) {
+                if (response.status === 404) {
+                    showNotFoundError();
+                    return;
+                }
+                throw new Error(`Server returned ${response.status}`);
+            }
+
+            const data = await response.json();
+            
+            if (!data || !data.daemon) {
+                throw new Error('Invalid response format');
+            }
+            
+            renderDaemonDetails(data);
+            updateStatus('Connected', 'icon-check');
+            initialLoadComplete = true;
+            
+        } catch (error) {
+            console.error('Failed to load daemon details:', error);
+            
+            if (!initialLoadComplete) {
+                showNetworkError(error.message);
+            } else {
+                showToast('error', 'Refresh failed', error.message);
+                updateStatus('Error', 'icon-warning');
+            }
+        }
+    }
+
+    // ===== Rendering =====
+    function renderDaemonDetails(data) {
+        const { daemon, config, active_builds } = data;
+        const contentArea = document.getElementById('content-area');
+        
+        const safeConfig = config || {};
+        const safeBuilds = Array.isArray(active_builds) ? active_builds : [];
+        const safeDaemon = daemon || {};
+
+        contentArea.innerHTML = `
+            <!-- Configuration Card -->
+            <div class="card">
+                <div class="card-header">
+                    <h2><span class="icon icon-daemon"></span> Configuration</h2>
+                    <span class="badge ${getStatusBadgeClass(safeDaemon.status)}">${escapeHtml(safeDaemon.status || 'Unknown')}</span>
+                </div>
+                <div class="card-body">
+                    <table class="config-table">
+                        <thead>
+                            <tr>
+                                <th>PID</th>
+                                <th>Gradle Version</th>
+                                <th>Last Activity</th>
+                                <th>Max Workers</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td><code>${escapeHtml(safeDaemon.pid || DAEMON_PID)}</code></td>
+                                <td>${safeDaemon.gradle_version || '—'}</td>
+                                <td>${safeDaemon.last_activity ? formatTime(safeDaemon.last_activity) : '—'}</td>
+                                <td>${safeConfig.max_workers || 'Default'}</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <table class="config-table">
+                        <thead>
+                            <tr>
+                                <th>Daemon Mode</th>
+                                <th>Parallel Execution</th>
+                                <th>Build Cache</th>
+                                <th>Configuration Cache</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td class="${safeConfig.daemon_enabled ? 'enabled' : 'disabled'}">${safeConfig.daemon_enabled ? 'Enabled' : 'Disabled'}</td>
+                                <td class="${safeConfig.parallel_enabled ? 'enabled' : 'disabled'}">${safeConfig.parallel_enabled ? 'Enabled' : 'Disabled'}</td>
+                                <td class="${safeConfig.caching_enabled ? 'enabled' : 'disabled'}">${safeConfig.caching_enabled ? 'Enabled' : 'Disabled'}</td>
+                                <td class="disabled">—</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <div class="jvm-section">
+                        <div class="jvm-label">JVM Arguments</div>
+                        <div class="jvm-args-box ${!safeConfig.jvm_args ? 'empty' : ''}">${safeConfig.jvm_args ? escapeHtml(safeConfig.jvm_args) : 'No custom JVM arguments configured'}</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Active Builds Card -->
+            <div class="card">
+                <div class="card-header">
+                    <h2><span class="icon icon-build"></span> Active Builds</h2>
+                    <span class="text-small text-muted">${safeBuilds.length} active build${safeBuilds.length !== 1 ? 's' : ''}</span>
+                </div>
+                <div class="card-body">
+                    ${renderBuilds(safeBuilds)}
+                </div>
+            </div>
+        `;
+    }
+
+    function renderBuilds(builds) {
+        if (!builds || builds.length === 0) {
+            return `
+                <div class="empty-state">
+                    <span class="icon icon-check icon-large"></span>
+                    <p>No active builds on this daemon</p>
+                    <p class="text-small text-muted mt-2">Builds will appear here when Gradle tasks are running</p>
+                </div>
+            `;
+        }
+
+        const cards = builds.map(build => `
+            <div class="build-card">
+                <div class="build-info">
+                    <span class="badge badge-busy">BUILDING</span>
+                    <span class="build-task"><code>${escapeHtml(build.task || 'Unknown task')}</code></span>
+                    <span class="build-time text-muted">Started: ${build.start_time ? formatTime(build.start_time) : 'Unknown'}</span>
+                </div>
+                <div class="build-actions">
+                    <button class="btn btn-secondary btn-sm" onclick="viewLogs()">
+                        <span class="icon icon-logs"></span> View Output
+                    </button>
+                </div>
+            </div>
+        `).join('');
+
+        return `<div class="build-list">${cards}</div>`;
+    }
+
+    // ===== Live Update Functions =====
+    function updateDaemonStatus(daemon) {
+        // Update status badge in card header
+        const statusBadge = document.querySelector('.card-header .badge');
+        if (statusBadge) {
+            statusBadge.className = `badge ${getStatusBadgeClass(daemon.status)}`;
+            statusBadge.textContent = daemon.status || 'Unknown';
+        }
+
+        // Update daemon info in table (first table, first row)
+        const firstTable = document.querySelector('.config-table tbody tr');
+        if (firstTable && daemon) {
+            const cells = firstTable.querySelectorAll('td');
+            if (cells.length >= 3) {
+                cells[1].textContent = daemon.gradle_version || '—';
+                cells[2].textContent = daemon.last_activity ? formatTime(daemon.last_activity) : '—';
+            }
+        }
+    }
+
+    function updateBuildsSection(builds) {
+        const buildsContainer = document.querySelector('.card:last-child .card-body');
+        const buildsCount = document.querySelector('.card:last-child .card-header .text-small');
+        
+        if (buildsContainer) {
+            buildsContainer.innerHTML = renderBuilds(builds);
+        }
+        if (buildsCount) {
+            buildsCount.textContent = `${builds.length} active build${builds.length !== 1 ? 's' : ''}`;
+        }
+    }
+
+    // ===== Error States =====
+    function showNotFoundError() {
+        const contentArea = document.getElementById('content-area');
+        contentArea.innerHTML = `
+            <div class="card">
+                <div class="card-body">
+                    <div class="error-state">
+                        <span class="icon icon-warning icon-large"></span>
+                        <h3>Daemon Not Found</h3>
+                        <p>Daemon with PID <code>${escapeHtml(DAEMON_PID)}</code> could not be found.</p>
+                        <p class="text-muted">This daemon may have been stopped or is no longer running.</p>
+                        <div class="error-actions">
+                            <a href="/" class="btn btn-primary">Return to Dashboard</a>
+                            <button class="btn btn-secondary" onclick="loadDaemonDetails()">Retry</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+        updateStatus('Not Found', 'icon-warning');
+    }
+
+    function showNetworkError(errorMessage) {
+        const contentArea = document.getElementById('content-area');
+        contentArea.innerHTML = `
+            <div class="card">
+                <div class="card-body">
+                    <div class="error-state">
+                        <span class="icon icon-warning icon-large"></span>
+                        <h3>Connection Error</h3>
+                        <p>Failed to load daemon details.</p>
+                        <p class="text-muted">${escapeHtml(errorMessage || 'Network error occurred')}</p>
+                        <div class="error-actions">
+                            <a href="/" class="btn btn-secondary">Return to Dashboard</a>
+                            <button class="btn btn-primary" onclick="loadDaemonDetails()">Try Again</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+        updateStatus('Disconnected', 'icon-warning');
+    }
+
+    // ===== Actions =====
+    function confirmStopDaemon() {
+        showConfirmModal(
+            'Stop Daemon?',
+            `Are you sure you want to stop daemon with PID ${DAEMON_PID}? Any running builds will be terminated.`,
+            () => stopDaemon(),
+            null
+        );
+    }
+
+    async function stopDaemon() {
+        const btn = document.getElementById('stop-daemon-btn');
+        if (btn) {
+            btn.classList.add('loading');
+            btn.disabled = true;
+        }
+
+        try {
+            const response = await fetch(`/api/daemons/${DAEMON_PID}/stop`, { method: 'POST' });
+            const result = await response.json();
+
+            if (result.success) {
+                showToast('success', 'Daemon stopped', `Daemon ${DAEMON_PID} was stopped successfully`);
+                setTimeout(() => { window.location.href = '/'; }, 1500);
+            } else {
+                throw new Error(result.error || 'Unknown error occurred');
+            }
+        } catch (error) {
+            console.error('Failed to stop daemon:', error);
+            showToast('error', 'Failed to stop daemon', error.message);
+            
+            if (btn) {
+                btn.classList.remove('loading');
+                btn.disabled = false;
+            }
+        }
+    }
+
+    function viewLogs() {
+        window.location.href = '/logs/gradle';
+    }
+
+    // ===== Initialization =====
+    document.addEventListener('DOMContentLoaded', () => {
+        updateStatus('Connecting...', 'icon-loading');
+    });
+</script>
+{% endblock %}

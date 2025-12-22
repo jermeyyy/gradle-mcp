@@ -579,9 +579,9 @@ def main() -> None:
     # Start the dashboard in the background
     try:
         dashboard_url = _start_dashboard()
-        print(f"🐘 Gradle MCP Dashboard: {dashboard_url}", flush=True)
+        print(f"🐘 Gradle MCP Dashboard: {dashboard_url}")
     except Exception as e:
-        print(f"⚠️  Failed to start dashboard: {e}", flush=True)
+        print(f"⚠️  Failed to start dashboard: {e}")
 
     # Run the MCP server
     mcp.run()

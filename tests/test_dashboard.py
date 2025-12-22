@@ -178,19 +178,20 @@ class TestFlaskApp:
     def test_create_app(self):
         """Test Flask app creation."""
         monitor = DaemonMonitor(Path("."))
-        app = create_app(monitor)
+        app, socketio = create_app(monitor)
         assert app is not None
+        assert socketio is not None
 
     def test_app_has_daemon_monitor_in_config(self):
         """Test that daemon monitor is stored in app config."""
         monitor = DaemonMonitor(Path("."))
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         assert app.config["daemon_monitor"] is monitor
 
     def test_api_daemons_endpoint(self):
         """Test the /api/daemons endpoint."""
         monitor = DaemonMonitor(Path("."))
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/daemons")
             assert response.status_code == 200
@@ -201,7 +202,7 @@ class TestFlaskApp:
     def test_api_sessions_endpoint(self):
         """Test the /api/sessions endpoint."""
         monitor = DaemonMonitor(Path("."))
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/sessions")
             assert response.status_code == 200
@@ -214,7 +215,7 @@ class TestFlaskApp:
         monitor = DaemonMonitor(Path("."))
         monitor.start_session("12345", "build")
         
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/sessions")
             assert response.status_code == 200
@@ -228,7 +229,7 @@ class TestFlaskApp:
         monitor = DaemonMonitor(Path("."))
         monitor.add_log("12345", "Test log message", "INFO")
         
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/logs/12345")
             assert response.status_code == 200
@@ -242,7 +243,7 @@ class TestFlaskApp:
         for i in range(10):
             monitor.add_log("12345", f"Log {i}", "INFO")
         
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/logs/12345?limit=3")
             assert response.status_code == 200
@@ -252,7 +253,7 @@ class TestFlaskApp:
     def test_index_endpoint(self):
         """Test the index page endpoint."""
         monitor = DaemonMonitor(Path("."))
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/")
             assert response.status_code == 200
@@ -262,9 +263,86 @@ class TestFlaskApp:
     def test_log_viewer_endpoint(self):
         """Test the log viewer page endpoint."""
         monitor = DaemonMonitor(Path("."))
-        app = create_app(monitor)
+        app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/logs/12345")
             assert response.status_code == 200
             # Should return HTML content
             assert b"<!DOCTYPE html>" in response.data or b"<html" in response.data
+
+    def test_daemon_details_page(self):
+        """Test the daemon details page renders."""
+        monitor = DaemonMonitor(Path("."))
+        app, _ = create_app(monitor)
+        with app.test_client() as client:
+            response = client.get("/daemon/12345")
+            assert response.status_code == 200
+            # Should return HTML content
+            assert b"<!DOCTYPE html>" in response.data or b"<html" in response.data
+            # Check for the Gradle MCP Dashboard title/branding
+            assert b"Gradle MCP Dashboard" in response.data
+            # Verify the daemon PID is set in the JavaScript variable
+            assert b'const DAEMON_PID = "12345"' in response.data
+
+    def test_api_daemon_details_not_found(self):
+        """Test 404 when daemon doesn't exist."""
+        monitor = DaemonMonitor(Path("."))
+        app, _ = create_app(monitor)
+        with app.test_client() as client:
+            response = client.get("/api/daemons/99999/details")
+            assert response.status_code == 404
+            data = response.get_json()
+            assert "error" in data
+
+    def test_api_daemon_details_success(self):
+        """Test getting daemon details for an existing daemon."""
+        from unittest.mock import patch, MagicMock
+        from datetime import datetime
+        
+        monitor = DaemonMonitor(Path("."))
+        
+        # Create a mock daemon
+        mock_daemon = DaemonInfo(
+            pid="12345",
+            status="IDLE",
+            gradle_version="8.5",
+            last_activity=datetime.now(),
+        )
+        
+        # Mock the get_daemons method to return our mock daemon
+        with patch.object(monitor, 'get_daemons', return_value=[mock_daemon]):
+            # Also mock the GradleWrapper.get_daemon_specific_config method
+            mock_config = {
+                "runtime_jvm_args": ["-Xmx2g", "-XX:MaxMetaspaceSize=512m"],
+                "jvm_args": "-Xmx2g",
+                "daemon_enabled": True,
+                "parallel_enabled": False,
+                "caching_enabled": True,
+                "max_workers": 4,
+                "distribution_url": "https://services.gradle.org/distributions/gradle-8.5-bin.zip",
+                "gradle_version": "8.5",
+            }
+            
+            with patch('gradle_mcp.gradle.GradleWrapper') as MockWrapper:
+                mock_wrapper_instance = MagicMock()
+                mock_wrapper_instance.get_daemon_specific_config.return_value = mock_config
+                MockWrapper.return_value = mock_wrapper_instance
+                
+                app, _ = create_app(monitor)
+                with app.test_client() as client:
+                    response = client.get("/api/daemons/12345/details")
+                    assert response.status_code == 200
+                    data = response.get_json()
+                    
+                    # Verify response structure
+                    assert "daemon" in data
+                    assert "config" in data
+                    assert "active_builds" in data
+                    
+                    # Verify daemon info
+                    assert data["daemon"]["pid"] == "12345"
+                    assert data["daemon"]["status"] == "IDLE"
+                    assert data["daemon"]["gradle_version"] == "8.5"
+                    
+                    # Verify config
+                    assert "runtime_jvm_args" in data["config"]

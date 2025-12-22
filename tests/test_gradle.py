@@ -518,3 +518,215 @@ BUILD FAILED in 30s
         assert len(error_info.failed_tasks) == 1
         assert len(error_info.compilation_errors) == 0
         assert "1 task failed" in error_info.summary
+
+
+class TestJvmArgsParsing:
+    """Test suite for JVM arguments parsing."""
+
+    def test_parse_jvm_args_heap_size(self):
+        """Test parsing -Xmx and -Xms arguments."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java -Xmx2g -Xms512m -jar gradle-daemon.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert "-Xmx2g" in args
+        assert "-Xms512m" in args
+
+    def test_parse_jvm_args_stack_size(self):
+        """Test parsing -Xss argument."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java -Xss1m -jar gradle-daemon.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert "-Xss1m" in args
+
+    def test_parse_jvm_args_xx_options(self):
+        """Test parsing -XX: JVM options."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java -XX:MaxMetaspaceSize=512m -XX:+HeapDumpOnOutOfMemoryError -jar gradle.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert "-XX:MaxMetaspaceSize=512m" in args
+        assert "-XX:+HeapDumpOnOutOfMemoryError" in args
+
+    def test_parse_jvm_args_system_properties(self):
+        """Test parsing -D system properties."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java -Duser.language=en -Dfile.encoding=UTF-8 -jar gradle.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert "-Duser.language=en" in args
+        assert "-Dfile.encoding=UTF-8" in args
+
+    def test_parse_jvm_args_add_opens(self):
+        """Test parsing --add-opens arguments."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -jar gradle.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert "--add-opens" in args[0]
+        assert len(args) == 2
+
+    def test_parse_jvm_args_add_exports(self):
+        """Test parsing --add-exports arguments."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java --add-exports java.base/sun.nio.ch=ALL-UNNAMED -jar gradle.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert "--add-exports" in args[0]
+
+    def test_parse_jvm_args_mixed(self):
+        """Test parsing mixed JVM arguments."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java -Xmx2g -Xms512m -XX:MaxMetaspaceSize=256m -Dorg.gradle.daemon=true --add-opens java.base/java.util=ALL-UNNAMED -jar gradle.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert len(args) == 5
+        assert "-Xmx2g" in args
+        assert "-Xms512m" in args
+        assert "-XX:MaxMetaspaceSize=256m" in args
+        assert "-Dorg.gradle.daemon=true" in args
+
+    def test_parse_jvm_args_empty_string(self):
+        """Test parsing empty command line."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        args = wrapper._parse_jvm_args("")
+        
+        assert args == []
+
+    def test_parse_jvm_args_none(self):
+        """Test parsing None command line."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        args = wrapper._parse_jvm_args(None)
+        
+        assert args == []
+
+    def test_parse_jvm_args_with_null_chars(self):
+        """Test parsing command line with null characters (from /proc/pid/cmdline)."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        # Simulates Linux /proc/pid/cmdline format with null separators
+        command_line = "java\x00-Xmx2g\x00-Xms512m\x00-jar\x00gradle.jar"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert "-Xmx2g" in args
+        assert "-Xms512m" in args
+
+    def test_parse_jvm_args_no_jvm_args(self):
+        """Test parsing command line with no JVM args."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        command_line = "java -jar gradle.jar build"
+        args = wrapper._parse_jvm_args(command_line)
+        
+        assert args == []
+
+
+class TestGetDaemonSpecificConfig:
+    """Test suite for get_daemon_specific_config method."""
+
+    def test_get_daemon_specific_config_returns_runtime_jvm_args_key(self, tmp_path):
+        """Test that get_daemon_specific_config returns runtime_jvm_args key."""
+        from unittest.mock import patch, MagicMock
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        # Mock subprocess.run to return a command line with JVM args
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = "java -Xmx2g -Xms512m -jar gradle-daemon.jar"
+        
+        with patch('subprocess.run', return_value=mock_result):
+            with patch('platform.system', return_value='Darwin'):
+                config = wrapper.get_daemon_specific_config("12345")
+                
+                assert "runtime_jvm_args" in config
+                assert isinstance(config["runtime_jvm_args"], list)
+
+    def test_get_daemon_specific_config_includes_base_config(self, tmp_path):
+        """Test that get_daemon_specific_config includes base config fields."""
+        from unittest.mock import patch, MagicMock
+        
+        # Create gradle.properties with some values
+        props_file = tmp_path / "gradle.properties"
+        props_file.write_text("org.gradle.jvmargs=-Xmx4g\norg.gradle.daemon=true\n")
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = "java -Xmx2g -jar gradle-daemon.jar"
+        
+        with patch('subprocess.run', return_value=mock_result):
+            with patch('platform.system', return_value='Darwin'):
+                config = wrapper.get_daemon_specific_config("12345")
+                
+                # Should have base config fields
+                assert "jvm_args" in config
+                assert "daemon_enabled" in config
+                assert "parallel_enabled" in config
+                assert "caching_enabled" in config
+                assert "max_workers" in config
+
+    def test_get_daemon_specific_config_extracts_jvm_args_on_macos(self, tmp_path):
+        """Test JVM arg extraction on macOS."""
+        from unittest.mock import patch, MagicMock
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = "java -Xmx4g -Xms1g -XX:MaxMetaspaceSize=512m -Dsome.prop=value -jar gradle-daemon.jar"
+        
+        with patch('subprocess.run', return_value=mock_result) as mock_run:
+            with patch('platform.system', return_value='Darwin'):
+                config = wrapper.get_daemon_specific_config("12345")
+                
+                # Verify ps command was called with correct args
+                mock_run.assert_called_once()
+                call_args = mock_run.call_args[0][0]
+                assert "ps" in call_args
+                assert "-p" in call_args
+                assert "12345" in call_args
+                
+                # Verify JVM args were extracted
+                assert "-Xmx4g" in config["runtime_jvm_args"]
+                assert "-Xms1g" in config["runtime_jvm_args"]
+                assert "-XX:MaxMetaspaceSize=512m" in config["runtime_jvm_args"]
+                assert "-Dsome.prop=value" in config["runtime_jvm_args"]
+
+    def test_get_daemon_specific_config_handles_process_not_found(self, tmp_path):
+        """Test handling when daemon process is not found."""
+        from unittest.mock import patch, MagicMock
+        
+        # Create a fake gradlew script
+        gradlew = tmp_path / "gradlew"
+        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
+        gradlew.chmod(0o755)
+        
+        wrapper = GradleWrapper(str(tmp_path))
+        
+        mock_result = MagicMock()
+        mock_result.returncode = 1  # Process not found
+        mock_result.stdout = ""
+        
+        with patch('subprocess.run', return_value=mock_result):
+            with patch('platform.system', return_value='Darwin'):
+                config = wrapper.get_daemon_specific_config("99999")
+                
+                # Should still return config with empty runtime_jvm_args
+                assert config["runtime_jvm_args"] == []
+

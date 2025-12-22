@@ -2,6 +2,133 @@
 
 {% block title %}Gradle MCP Dashboard{% endblock %}
 
+{% block extra_styles %}
+<style>
+    /* Toast notifications */
+    .toast-container {
+        position: fixed;
+        bottom: 24px;
+        right: 24px;
+        z-index: 1000;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+    }
+
+    .toast {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 14px 20px;
+        background-color: var(--bg-secondary);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+        animation: slideIn 0.3s ease-out;
+        max-width: 400px;
+    }
+
+    .toast.success { border-left: 4px solid var(--accent-green); }
+    .toast.error { border-left: 4px solid var(--accent-red); }
+    .toast.warning { border-left: 4px solid var(--accent-yellow); }
+
+    .toast-content { flex: 1; }
+    .toast-title { font-weight: 500; color: var(--text-primary); margin-bottom: 2px; }
+    .toast-message { font-size: 0.85rem; color: var(--text-secondary); }
+
+    .toast-close {
+        background: none;
+        border: none;
+        color: var(--text-muted);
+        cursor: pointer;
+        padding: 4px;
+        font-size: 1.2rem;
+        line-height: 1;
+    }
+    .toast-close:hover { color: var(--text-primary); }
+
+    @keyframes slideIn {
+        from { transform: translateX(100%); opacity: 0; }
+        to { transform: translateX(0); opacity: 1; }
+    }
+
+    @keyframes slideOut {
+        from { transform: translateX(0); opacity: 1; }
+        to { transform: translateX(100%); opacity: 0; }
+    }
+
+    /* Confirmation modal */
+    .modal-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background-color: rgba(0, 0, 0, 0.6);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 1001;
+    }
+
+    .modal {
+        background-color: var(--bg-secondary);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        padding: 24px;
+        max-width: 400px;
+        width: 90%;
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+    }
+
+    .modal-icon {
+        display: block;
+        width: 48px;
+        height: 48px;
+        margin: 0 auto 16px;
+    }
+
+    .modal h3 {
+        font-size: 1.1rem;
+        font-weight: 500;
+        color: var(--text-primary);
+        margin-bottom: 10px;
+        text-align: center;
+    }
+
+    .modal p {
+        color: var(--text-secondary);
+        font-size: 0.9rem;
+        text-align: center;
+        margin-bottom: 24px;
+    }
+
+    .modal-actions {
+        display: flex;
+        justify-content: center;
+        gap: 12px;
+    }
+
+    /* Button loading state */
+    .btn.loading {
+        position: relative;
+        color: transparent !important;
+        pointer-events: none;
+    }
+
+    .btn.loading::after {
+        content: '';
+        position: absolute;
+        width: 16px;
+        height: 16px;
+        border: 2px solid rgba(255, 255, 255, 0.3);
+        border-top-color: white;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+    }
+</style>
+{% endblock %}
+
 {% block content %}
 <header>
     <div class="container">
@@ -46,6 +173,12 @@
         </div>
     </div>
 </div>
+
+<!-- Toast container -->
+<div id="toast-container" class="toast-container"></div>
+
+<!-- Modal container -->
+<div id="modal-container"></div>
 {% endblock %}
 
 {% block scripts %}
@@ -53,6 +186,75 @@
     // Socket.IO connection
     const socket = io();
     let isConnected = false;
+
+    // ===== Toast Notifications =====
+    function showToast(type, title, message, duration = 5000) {
+        const container = document.getElementById('toast-container');
+        const toast = document.createElement('div');
+        toast.className = `toast ${type}`;
+        
+        toast.innerHTML = `
+            <span class="icon icon-${type === 'success' ? 'check' : 'warning'}"></span>
+            <div class="toast-content">
+                <div class="toast-title">${escapeHtml(title)}</div>
+                ${message ? `<div class="toast-message">${escapeHtml(message)}</div>` : ''}
+            </div>
+            <button class="toast-close" onclick="this.parentElement.remove()">×</button>
+        `;
+        
+        container.appendChild(toast);
+        
+        setTimeout(() => {
+            if (toast.parentElement) {
+                toast.style.animation = 'slideOut 0.3s ease-out forwards';
+                setTimeout(() => toast.remove(), 300);
+            }
+        }, duration);
+    }
+
+    // ===== Confirmation Modal =====
+    function showConfirmModal(title, message, confirmText, onConfirm, onCancel) {
+        const container = document.getElementById('modal-container');
+        
+        container.innerHTML = `
+            <div class="modal-overlay" id="modal-overlay">
+                <div class="modal">
+                    <span class="modal-icon icon icon-warning"></span>
+                    <h3>${escapeHtml(title)}</h3>
+                    <p>${escapeHtml(message)}</p>
+                    <div class="modal-actions">
+                        <button class="btn btn-secondary" id="modal-cancel">Cancel</button>
+                        <button class="btn btn-danger" id="modal-confirm">${escapeHtml(confirmText)}</button>
+                    </div>
+                </div>
+            </div>
+        `;
+        
+        document.getElementById('modal-cancel').onclick = () => {
+            container.innerHTML = '';
+            if (onCancel) onCancel();
+        };
+        
+        document.getElementById('modal-confirm').onclick = () => {
+            container.innerHTML = '';
+            if (onConfirm) onConfirm();
+        };
+        
+        document.getElementById('modal-overlay').onclick = (e) => {
+            if (e.target.id === 'modal-overlay') {
+                container.innerHTML = '';
+                if (onCancel) onCancel();
+            }
+        };
+    }
+
+    // ===== Utility Functions =====
+    function escapeHtml(text) {
+        if (!text) return '';
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
 
     // Connection status
     socket.on('connect', () => {
@@ -170,6 +372,9 @@
                             </td>
                             <td>
                                 <div style="display: flex; gap: 8px; align-items: center;">
+                                    <button class="btn btn-primary btn-sm" onclick="viewDaemonDetails('${daemon.pid}')">
+                                        Details
+                                    </button>
                                     <button class="btn btn-secondary btn-sm" onclick="viewLogs('${daemon.pid}')">
                                         <span class="icon icon-logs"></span> Logs
                                     </button>
@@ -207,52 +412,62 @@
     }
 
     // Stop a specific daemon
-    async function stopDaemon(pid) {
-        if (!confirm(`Stop daemon with PID ${pid}?`)) return;
+    function stopDaemon(pid) {
+        showConfirmModal(
+            'Stop Daemon?',
+            `Are you sure you want to stop daemon with PID ${pid}?`,
+            'Stop Daemon',
+            async () => {
+                try {
+                    const response = await fetch(`/api/daemons/${pid}/stop`, { method: 'POST' });
+                    const result = await response.json();
 
-        try {
-            const response = await fetch(`/api/daemons/${pid}/stop`, { method: 'POST' });
-            const result = await response.json();
-
-            if (result.success) {
-                alert(`Daemon ${pid} stopped successfully`);
-                // Refresh dashboard data
-                refreshDashboard();
-            } else {
-                alert(`Failed to stop daemon: ${result.error || 'Unknown error'}`);
-            }
-        } catch (error) {
-            console.error('Failed to stop daemon:', error);
-            alert('Failed to stop daemon');
-        }
+                    if (result.success) {
+                        showToast('success', 'Daemon stopped', `Daemon ${pid} stopped successfully`);
+                        refreshDashboard();
+                    } else {
+                        showToast('error', 'Failed to stop daemon', result.error || 'Unknown error');
+                    }
+                } catch (error) {
+                    console.error('Failed to stop daemon:', error);
+                    showToast('error', 'Failed to stop daemon', error.message);
+                }
+            },
+            null
+        );
     }
 
     // Stop all daemons
-    async function stopAllDaemons() {
-        if (!confirm('Stop all Gradle daemons?')) return;
+    function stopAllDaemons() {
+        showConfirmModal(
+            'Stop All Daemons?',
+            'Are you sure you want to stop all Gradle daemons? Any running builds will be terminated.',
+            'Stop All',
+            async () => {
+                const btn = document.getElementById('stop-all-btn');
+                btn.classList.add('loading');
+                btn.disabled = true;
 
-        const btn = document.getElementById('stop-all-btn');
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner"></span> Stopping...';
+                try {
+                    const response = await fetch('/api/daemons/stop', { method: 'POST' });
+                    const result = await response.json();
 
-        try {
-            const response = await fetch('/api/daemons/stop', { method: 'POST' });
-            const result = await response.json();
-
-            if (result.success) {
-                alert('All daemons stopped successfully');
-                // Refresh dashboard data
-                refreshDashboard();
-            } else {
-                alert(`Failed to stop daemons: ${result.error || 'Unknown error'}`);
-            }
-        } catch (error) {
-            console.error('Failed to stop daemons:', error);
-            alert('Failed to stop daemons');
-        } finally {
-            btn.disabled = false;
-            btn.innerHTML = 'Stop All Daemons';
-        }
+                    if (result.success) {
+                        showToast('success', 'All daemons stopped', 'All Gradle daemons have been stopped');
+                        refreshDashboard();
+                    } else {
+                        showToast('error', 'Failed to stop daemons', result.error || 'Unknown error');
+                    }
+                } catch (error) {
+                    console.error('Failed to stop daemons:', error);
+                    showToast('error', 'Failed to stop daemons', error.message);
+                } finally {
+                    btn.classList.remove('loading');
+                    btn.disabled = false;
+                }
+            },
+            null
+        );
     }
 
     // Refresh all dashboard data
@@ -268,6 +483,11 @@
     // View logs for a daemon - all build output goes to 'gradle' logs
     function viewLogs() {
         window.location.href = `/logs/gradle`;
+    }
+
+    // View daemon details page
+    function viewDaemonDetails(pid) {
+        window.location.href = `/daemon/${pid}`;
     }
 
     // Initialize - request initial data

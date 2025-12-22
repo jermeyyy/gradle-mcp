@@ -203,6 +203,44 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
 
         return jsonify(result)
 
+    @app.route("/api/daemons/<pid>/details")
+    def api_daemon_details(pid: str) -> Any:
+        """API endpoint to get detailed daemon configuration and status."""
+        monitor: DaemonMonitor = app.config["daemon_monitor"]
+
+        # Get daemon info
+        daemons = monitor.get_daemons()
+        daemon = next((d for d in daemons if d.pid == pid), None)
+
+        if not daemon:
+            return jsonify({"error": "Daemon not found"}), 404
+
+        # Get Gradle configuration (including runtime JVM args for this daemon)
+        from gradle_mcp.gradle import GradleWrapper
+        wrapper = GradleWrapper(str(monitor.project_root))
+        
+        try:
+            config = wrapper.get_daemon_specific_config(pid)
+        except Exception:
+            # Fall back to basic config if daemon-specific extraction fails
+            config = wrapper.get_config()
+            config["runtime_jvm_args"] = []
+
+        # Get builds for this daemon
+        builds = log_store.get_active_builds()
+        daemon_builds = [b for b in builds if b.get("daemon_pid") == pid]
+
+        return jsonify({
+            "daemon": daemon.to_dict(),
+            "config": config,
+            "active_builds": daemon_builds
+        })
+
+    @app.route("/daemon/<daemon_pid>")
+    def daemon_details(daemon_pid: str) -> str:
+        """Daemon details page for a specific daemon."""
+        return render_template("daemon_details.html", daemon_pid=daemon_pid)
+
     # SocketIO event handlers
     @socketio.on("connect")
     def handle_connect() -> None:
