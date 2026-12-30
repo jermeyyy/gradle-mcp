@@ -15,7 +15,8 @@ Use the gradle-mcp tools for every step. Don't run `./gradlew` in a shell.
 3. If `compilation_errors` is empty, the cause isn't a Kotlin compiler error, and the result doesn't
    carry Gradle's raw output. For a test task, read the module's `build/test-results/` or
    `build/reports/tests/`. For anything else, read the build script of the failed task's module, and
-   point the user to the logs page of the web dashboard, which shows the full output.
+   point the user to the logs page of the web dashboard, which shows recent output. Early
+   lines of a very long build may be gone from it.
 4. Verify by running only the failed task, such as `:app:compileKotlin`. That is faster than a
    full `build`. For one test, use `args=["--tests", "com.example.MyTest"]`.
 5. When that task passes, run the task that was asked for originally.

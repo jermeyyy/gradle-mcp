@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from gradle_mcp.server import mcp
 FAKE_GRADLEW = """#!/bin/sh
 echo $$ > gradlew.pid
 case "$*" in
+  *nested*) sleep 60 & echo $! > child.pid; wait ;;
   *slow*) echo "> Task :app:slow"; exec sleep 60 ;;
   *broken*)
     echo "> Task :app:broken FAILED"
@@ -164,6 +166,18 @@ async def test_cancelled_call_stops_gradle(project: Path):
         await _wait_until(lambda: log_store.get_active_builds() == [])
 
 
+async def test_cancel_stops_children_of_a_wrapper_without_exec(project: Path):
+    child_file = project / "child.pid"
+    build = asyncio.create_task(gradle_module.GradleWrapper(str(project)).run_task("nested"))
+    await _wait_until(lambda: child_file.exists() and child_file.read_text().strip())
+    child = int(child_file.read_text())
+    build.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await build
+    await _wait_until(lambda: not _is_alive(child))
+    assert log_store.get_active_builds() == []
+
+
 async def test_build_runs_in_background_and_reports_status(project: Path):
     async with Client(mcp) as client:
         started = time.monotonic()
@@ -216,6 +230,9 @@ def test_stdout_carries_only_protocol_messages(project: Path):
         text=True,
     )
     assert process.stdin and process.stdout
+    # Ends the blocking reads below if the server stops answering
+    watchdog = threading.Timer(20, process.kill)
+    watchdog.start()
     try:
         client_info = {"name": "test", "version": "1"}
         process.stdin.write(
@@ -236,6 +253,7 @@ def test_stdout_carries_only_protocol_messages(project: Path):
             pass
         assert message["result"]["structuredContent"]["success"]
     finally:
+        watchdog.cancel()
         process.kill()
         process.wait()
 
