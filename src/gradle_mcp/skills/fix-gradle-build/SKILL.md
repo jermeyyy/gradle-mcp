@@ -29,7 +29,8 @@ such as `:app:test`.
 
 ## The build is stuck, slow or out of memory
 
-1. Progress that repeats the same task with a growing time means that task is still working. Wait for it.
+1. Progress names the last task Gradle printed, not always the one running now. A growing time with
+   the same last task usually means a long task is working, so wait before you step in.
 2. Call `daemon_status`. Many busy daemons compete for memory.
 3. Call `get_gradle_config` and check the `-Xmx` value in `jvm_args`.
 4. Call `stop_daemon` only if the daemons are stuck, because it also ends builds that others run on

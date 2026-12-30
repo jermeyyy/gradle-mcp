@@ -261,7 +261,7 @@ Get current Gradle configuration including memory settings.
 ### Features for agents
 
 - **Background builds** — `run_task` and `clean` support [MCP background tasks](https://modelcontextprotocol.io/extensions/tasks/overview). A client that supports them gets a task handle at once and polls for status and the result. Other clients wait for the result as before.
-- **Live progress** — Builds report the current Gradle task, and send a heartbeat every 15 seconds when one task runs for long.
+- **Live progress** — Builds report the elapsed time, the number of tasks and the last task Gradle printed, with a heartbeat every 15 seconds during long tasks.
 - **Cancellation** — Cancelling a call or a background task stops Gradle.
 - **Tool annotations** — Tools declare whether they are read-only or destructive, so clients can decide when to ask for confirmation.
 - **Build-fixing skill** — `skill://fix-gradle-build/SKILL.md` explains how to diagnose a failing, stuck or slow build with these tools.

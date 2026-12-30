@@ -116,7 +116,11 @@ def _simple_error(summary: str) -> ErrorInfo:
 
 
 class BuildProgress:
-    """Tracks how far a Gradle build has come, based on its plain console output."""
+    """Tracks how far a Gradle build has come, based on its plain console output.
+
+    Gradle prints a task's line when the task first writes output or finishes, not when it
+    starts. So the last line seen doesn't always name the task that is running now.
+    """
 
     TASK_LINE = re.compile(r"^> Task (:\S+)")
 
@@ -127,19 +131,22 @@ class BuildProgress:
             label: Task names the build was started with.
         """
         self.tasks_seen = 0
-        self.current = f"Starting {label}"
+        self.label = label
+        self.last_task: str | None = None
         self._started = time.monotonic()
 
     def observe(self, line: str) -> None:
         """Update progress from one line of Gradle output."""
         if match := self.TASK_LINE.match(line):
             self.tasks_seen += 1
-            self.current = match.group(1)
+            self.last_task = match.group(1)
 
     def message(self) -> str:
         """Describe the current state in one short line."""
         elapsed = int(time.monotonic() - self._started)
-        return f"{self.current} ({self.tasks_seen} tasks so far, {elapsed}s)"
+        if self.last_task is None:
+            return f"Running {self.label} ({elapsed}s, no task finished yet)"
+        return f"Running {self.label} ({elapsed}s, {self.tasks_seen} tasks, last: {self.last_task})"
 
 
 async def _report_progress(ctx: "Context", progress: BuildProgress) -> None:
