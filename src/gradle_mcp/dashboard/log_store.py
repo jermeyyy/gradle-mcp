@@ -8,6 +8,7 @@ from typing import Any
 
 # Module-level shared storage - this will be shared across all imports
 _logs: deque = deque(maxlen=5000)
+_log_counter = 0  # ID of the newest entry, never reset, so a page can tell old entries from new
 _lock = Lock()
 
 # Track active builds
@@ -155,36 +156,42 @@ def add_log(message: str, level: str = "INFO", build_id: str | None = None) -> N
     if not message.strip():
         return
     
-    entry = {
-        "timestamp": datetime.now().isoformat(),
-        "level": level,
-        "message": message,
-        "build_id": build_id,
-    }
-    
+    global _log_counter
     with _lock:
-        _logs.append(entry)
+        _log_counter += 1
+        _logs.append(
+            {
+                "id": _log_counter,
+                "timestamp": datetime.now().isoformat(),
+                "level": level,
+                "message": message,
+                "build_id": build_id,
+            }
+        )
     
-    # Emit WebSocket event for real-time update
+    # Let open log pages know, in batches
     try:
-        from .app import emit_log
-        emit_log(entry)
+        from .app import schedule_log_batch
+        schedule_log_batch()
     except Exception:
         pass  # Ignore if socketio not available
 
 
-def get_logs(limit: int = 500) -> list[dict[str, Any]]:
+def get_logs(limit: int = 500, after_id: int = 0) -> list[dict[str, Any]]:
     """Get recent logs.
     
     Args:
         limit: Maximum number of log entries to return.
+        after_id: Return only entries newer than the one with this ID.
         
     Returns:
         List of log entry dictionaries.
     """
     with _lock:
         logs = list(_logs)
-        return logs[-limit:] if len(logs) > limit else logs
+    if after_id:
+        logs = [entry for entry in logs if entry["id"] > after_id]
+    return logs[-limit:] if len(logs) > limit else logs
 
 
 def clear_logs() -> None:

@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, render_template, request
-from flask_socketio import SocketIO, emit
+from flask_socketio import SocketIO, emit, join_room
 
 from .daemon_monitor import DaemonMonitor
 from . import log_store
@@ -16,10 +16,21 @@ from . import log_store
 
 # How often the daemon list is refreshed while a page is open
 REFRESH_SECONDS = 15.0
+# How many log entries a log page shows
+LOG_PAGE_SIZE = 500
+# How long new log entries are collected before they are sent to the log pages
+LOG_BATCH_SECONDS = 0.2
+# Socket.IO room of the pages that show logs
+LOG_ROOM = "logs"
 
 # Global SocketIO instance for emitting events from other modules
 _socketio: SocketIO | None = None
 _app: Flask | None = None
+
+# Held while sending logs, so that a batch read before a clear can't arrive after it
+_log_send_lock = threading.Lock()
+_last_sent_log_id = 0
+_log_batch_scheduled = threading.Event()
 
 
 def get_socketio() -> SocketIO | None:
@@ -27,15 +38,26 @@ def get_socketio() -> SocketIO | None:
     return _socketio
 
 
-def emit_log(log_entry: dict) -> None:
-    """Emit a new log entry to all connected clients.
-    
-    Args:
-        log_entry: The log entry dictionary to emit.
-    """
-    if _socketio:
-        # Use namespace=None and broadcast from background thread
-        _socketio.emit("new_log", log_entry, namespace="/")
+def schedule_log_batch() -> None:
+    """Send new log entries to the open log pages soon, together with others that follow."""
+    if not (_app and _app.config["log_viewers"]) or _log_batch_scheduled.is_set():
+        return
+    _log_batch_scheduled.set()
+    timer = threading.Timer(LOG_BATCH_SECONDS, _send_log_batch)
+    timer.daemon = True
+    timer.start()
+
+
+def _send_log_batch() -> None:
+    """Send the entries added since the last batch, skipping any a page would drop right away."""
+    global _last_sent_log_id
+    # Cleared before reading, so an entry added from now on schedules the next batch
+    _log_batch_scheduled.clear()
+    with _log_send_lock:
+        entries = log_store.get_logs(limit=LOG_PAGE_SIZE, after_id=_last_sent_log_id)
+        if entries and _socketio:
+            _last_sent_log_id = entries[-1]["id"]
+            _socketio.emit("new_logs", entries, namespace="/", to=LOG_ROOM)
 
 
 def emit_builds_changed() -> None:
@@ -131,6 +153,8 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     app.config["daemon_monitor"] = daemon_monitor
     # IDs of connected pages. Without any, there is no need to ask Gradle for its status
     app.config["clients"] = set()
+    # IDs of connected pages that show logs. Without any, new log lines aren't sent at all
+    app.config["log_viewers"] = set()
 
     @app.before_request
     def reject_other_websites() -> Any:
@@ -148,7 +172,7 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     @app.route("/logs/<daemon_id>")
     def log_viewer(daemon_id: str) -> str:
         """Log viewer page for a specific daemon."""
-        return render_template("logs.html", daemon_id=daemon_id)
+        return render_template("logs.html", daemon_id=daemon_id, page_size=LOG_PAGE_SIZE)
 
     @app.route("/api/daemons")
     def api_daemons() -> Any:
@@ -181,8 +205,9 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     @app.route("/api/logs/<daemon_pid>/clear", methods=["POST"])
     def api_clear_logs(daemon_pid: str) -> Any:
         """API endpoint to clear logs."""
-        log_store.clear_logs()
-        socketio.emit("logs_cleared", {})
+        with _log_send_lock:
+            log_store.clear_logs()
+            socketio.emit("logs_cleared", {}, to=LOG_ROOM)
         return jsonify({"success": True})
 
     @app.route("/api/daemons/stop", methods=["POST"])
@@ -263,13 +288,13 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         monitor: DaemonMonitor = app.config["daemon_monitor"]
         daemons = monitor.get_daemons()
         emit("daemons_update", [d.to_dict() for d in daemons])
-        emit("logs_update", log_store.get_logs(limit=500))
         emit("builds_update", log_store.get_active_builds())
 
     @socketio.on("disconnect")
     def handle_disconnect(*args: object) -> None:
         """Forget a disconnected client."""
         app.config["clients"].discard(request.sid)  # type: ignore[attr-defined]
+        app.config["log_viewers"].discard(request.sid)  # type: ignore[attr-defined]
 
     @socketio.on("request_daemons")
     def handle_request_daemons() -> None:
@@ -280,8 +305,11 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
 
     @socketio.on("request_logs")
     def handle_request_logs() -> None:
-        """Handle request for logs."""
-        emit("logs_update", log_store.get_logs(limit=500))
+        """Send the recent logs, and from now on also new ones."""
+        with _log_send_lock:
+            join_room(LOG_ROOM)
+            app.config["log_viewers"].add(request.sid)  # type: ignore[attr-defined]
+            emit("logs_update", log_store.get_logs(limit=LOG_PAGE_SIZE))
 
     return app, socketio
 

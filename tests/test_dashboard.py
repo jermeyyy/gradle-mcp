@@ -16,7 +16,7 @@ from gradle_mcp.dashboard import (
     DashboardServer,
     log_store,
 )
-from gradle_mcp.dashboard.app import find_available_port, create_app
+from gradle_mcp.dashboard.app import LOG_BATCH_SECONDS, create_app, find_available_port
 
 
 class TestDaemonMonitor:
@@ -245,6 +245,54 @@ class TestFlaskApp:
             assert len(client.get("/api/logs/12345").get_json()) == 10
             limited = client.get("/api/logs/12345?limit=3").get_json()
         assert [entry["message"] for entry in limited] == ["Log 7", "Log 8", "Log 9"]
+
+    def test_new_logs_are_sent_in_batches_to_log_pages_only(self):
+        """A log page gets the newest lines in few messages, and other pages get none."""
+        log_store.clear_logs()
+        log_store.add_log("before")
+        monitor = DaemonMonitor(Path("."))
+        monitor.get_daemons = lambda fresh=False: []
+        app, socketio = create_app(monitor)
+        log_page, other_page = socketio.test_client(app), socketio.test_client(app)
+        log_page.emit("request_logs")
+        first = [e for e in log_page.get_received() if e["name"] == "logs_update"]
+        assert [entry["message"] for entry in first[0]["args"][0]] == ["before"]
+
+        for i in range(2000):
+            log_store.add_log(f"line {i}")
+        batches: list[list[dict]] = []
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            batches += [e["args"][0] for e in log_page.get_received() if e["name"] == "new_logs"]
+            if batches and batches[-1][-1]["message"] == "line 1999":
+                break
+            time.sleep(0.02)
+
+        assert batches[-1][-1]["message"] == "line 1999"
+        assert len(batches) <= 10
+        assert all(len(batch) <= 500 for batch in batches)
+        ids = [entry["id"] for batch in batches for entry in batch]
+        assert ids == sorted(set(ids))
+        names = {event["name"] for event in other_page.get_received()}
+        assert not names & {"logs_update", "new_logs"}
+
+        log_page.disconnect()
+        assert app.config["log_viewers"] == set()
+
+    def test_cleared_logs_are_not_sent_later(self):
+        """Lines waiting for the next batch are dropped when the logs are cleared."""
+        monitor = DaemonMonitor(Path("."))
+        monitor.get_daemons = lambda fresh=False: []
+        app, socketio = create_app(monitor)
+        page = socketio.test_client(app)
+        page.emit("request_logs")
+        page.get_received()
+
+        log_store.add_log("old")
+        with app.test_client() as client:
+            client.post("/api/logs/gradle/clear")
+        time.sleep(LOG_BATCH_SECONDS + 0.2)
+        assert [event["name"] for event in page.get_received()] == ["logs_cleared"]
 
     def test_other_websites_cannot_stop_daemons(self):
         """A POST from another website's page is refused before it reaches Gradle."""
