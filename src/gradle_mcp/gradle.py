@@ -15,6 +15,13 @@ from typing import TYPE_CHECKING
 import anyio
 from pydantic import BaseModel
 
+from gradle_mcp.safety import (
+    redact_command,
+    split_property_flag,
+    validate_property,
+    validate_task_name,
+)
+
 if TYPE_CHECKING:
     from fastmcp import Context
     from gradle_mcp.dashboard.daemon_monitor import DaemonMonitor
@@ -352,9 +359,6 @@ class GradleWrapper:
         # Daemon options
         "--daemon",
         "--no-daemon",
-        "--foreground",
-        "--stop",
-        "--status",
     }
 
     # Dangerous arguments that should never be allowed
@@ -362,10 +366,6 @@ class GradleWrapper:
     DANGEROUS_GRADLE_ARGS = {
         "--init-script",
         "-I",  # Can execute arbitrary Groovy/Kotlin code
-        "--project-prop",
-        "-P",  # Can inject properties
-        "--system-prop",
-        "-D",  # Can set system properties
         "--settings-file",
         "-c",  # Can load arbitrary settings
         "--build-file",
@@ -547,6 +547,17 @@ class GradleWrapper:
         i = 0
         while i < len(args):
             arg = args[i]
+
+            # Properties are checked by name and value (see gradle_mcp.safety)
+            prop = split_property_flag(arg)
+            if prop is not None:
+                flag, name_value = prop
+                if name_value is None:
+                    i += 1
+                    name_value = args[i] if i < len(args) else ""
+                validate_property(flag, name_value)
+                i += 1
+                continue
 
             # Check if this is a dangerous argument
             if arg in self.DANGEROUS_GRADLE_ARGS:
@@ -947,6 +958,8 @@ class GradleWrapper:
             # Use tasks --all to get all tasks including inherited ones
             # For root project (: or empty), use just "tasks", for subprojects use "project:tasks"
             is_root = project == ":" or project == "" or project is None
+            if not is_root:
+                validate_task_name(project)
             task_cmd = "tasks" if is_root else f"{project}:tasks"
             result = subprocess.run(
                 [str(self.wrapper_script), task_cmd, "--all"],
@@ -1048,8 +1061,9 @@ class GradleWrapper:
         # Normalize to list
         task_list = tasks if isinstance(tasks, list) else [tasks]
 
-        # Check all tasks for cleaning patterns
+        # Check all tasks for option injection and cleaning patterns
         for task in task_list:
+            validate_task_name(task)
             if self._is_cleaning_task(task):
                 raise ValueError(
                     f"Task '{task}' is a cleaning task and cannot be run via run_task. "
@@ -1095,6 +1109,8 @@ class GradleWrapper:
         """
         # Root project if project is None, empty, or ":"
         is_root = project is None or project == "" or project == ":"
+        if project and not is_root:
+            validate_task_name(project)
         project_arg = "" if is_root else f"{project}:"
         # Build command - daemon is enabled by default
         # Use --console=plain for clean, parseable output without ANSI codes
@@ -1129,7 +1145,7 @@ class GradleWrapper:
         Raises:
             asyncio.CancelledError: If the client cancels the call. Gradle is stopped first.
         """
-        logger.info(f"Executing: {' '.join(cmd)}")
+        logger.info(f"Executing: {redact_command(cmd)}")
 
         # Track this build in the dashboard
         build_id: str | None = None

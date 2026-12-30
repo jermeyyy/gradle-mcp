@@ -158,6 +158,24 @@ Your AI assistant can now execute Gradle commands:
 | `GRADLE_OPTS` | JVM options for Gradle client | — |
 | `JAVA_OPTS` | General Java options | — |
 | `GRADLE_MCP_FEEDBACK_FILE` | If set, agents get a `submit_feedback` tool, and each report is appended to this file as a JSON line | — (tool is off) |
+| `GRADLE_MCP_ALLOWED_PROJECT_PROPERTIES` | Extra `-P` names to allow, comma-separated (`name` or `prefix.*`) | — |
+| `GRADLE_MCP_ALLOWED_SYSTEM_PROPERTIES` | Extra `-D` names to allow, comma-separated (`name` or `prefix.*`) | — |
+
+### Passing `-P` and `-D`
+
+`run_task` checks every property before Gradle starts:
+
+- **`-P`** accepts your project's own properties, such as `-Pflavor=paid`. Properties under `android.`, `kotlin.`, `gradle.`, `org.gradle.` and `org.jetbrains.` must be allowed by you first, except Android test runner arguments and common Gradle switches.
+- **`-D`** accepts common Gradle switches, such as `-Dorg.gradle.caching=true`. Other names must be allowed by you first.
+- **Values** must be plain text: no URLs, absolute paths, `..` or shell characters. Names you allow yourself can have any value on one line.
+- **Always blocked**, even if you list them: properties that can run code or move build output, such as `org.gradle.jvmargs`, `org.gradle.java.home`, `java.*` and `buildDir`.
+
+Allow a name only if your build is safe with any value an agent might choose for it. For example, do not allow a property that your build script uses as a script path or a command.
+
+```bash
+export GRADLE_MCP_ALLOWED_PROJECT_PROPERTIES="serverUrl,android.injected.signing.*"
+export GRADLE_MCP_ALLOWED_SYSTEM_PROPERTIES="app.test.*"
+```
 
 ### Example Configuration
 
@@ -285,6 +303,9 @@ run_task(task=":app:build", args=["--info"])
 
 # Run tests, skipping integration tests
 run_task(task=":app:test", args=["-x", "integrationTest"])
+
+# Pass a project property
+run_task(task=":app:assemble", args=["-Pflavor=paid"])
 
 # Run multiple tasks
 run_task(task=[":core:build", ":app:assemble"])
