@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from gradle_mcp.build_output import shorten
 from gradle_mcp.dashboard import DaemonMonitor, DashboardServer, log_store
+from gradle_mcp import gradle as gradle_module
 from gradle_mcp.gradle import GradleWrapper, stop_running_builds
 from gradle_mcp.safety import redact_command
 
@@ -53,6 +54,8 @@ Use these tools instead of running `./gradlew` or `gradle` commands directly in 
 - `run_task`: Execute one or more Gradle tasks
 - `clean`: Clean build artifacts for a project
 - `get_build_log`: Read or search the full output of a recent or running build
+- `cancel_build`: Stop a running build. Use it after giving up on a `run_task` or `clean` call,
+  because the build may still be running
 
 ### Daemon Management
 - `daemon_status`: Check the status of running Gradle daemons (memory usage, state, etc.)
@@ -663,6 +666,37 @@ async def get_build_log(
         total_lines=log.total_lines,
         lines=[f"{number}: {shorten(line, 2000)}" for number, line in lines],
     )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+    )
+)
+async def cancel_build(build_id: str | None = None) -> str:
+    """Stop a running build without stopping the Gradle daemon.
+
+    Use it after you gave up on a run_task or clean call, because some clients only stop waiting
+    and leave the build running.
+
+    Args:
+        build_id: Build to stop. Default: the only running build.
+
+    Returns:
+        What was stopped.
+    """
+    running = gradle_module.running_builds()
+    if build_id is None:
+        if len(running) > 1:
+            raise ToolError(f"Several builds are running, so pass build_id: {', '.join(running)}")
+        if not running:
+            return "No build is running."
+        build_id = running[0]
+    if not await gradle_module.cancel_build(build_id):
+        raise ToolError(
+            f"Build '{build_id}' isn't running. Running now: {', '.join(running) or 'none'}"
+        )
+    return f"Stopped {build_id}."
 
 
 def _stop_builds_on_signal() -> None:

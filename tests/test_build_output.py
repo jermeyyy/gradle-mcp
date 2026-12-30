@@ -225,3 +225,58 @@ def test_daemon_status_lines():
         ("21751", False, None),
     ]
     assert daemons[1].info == "stop command received"
+
+
+def test_kotlin_warnings_do_not_crowd_out_the_output():
+    warnings = [f"w: file:///p/src/A.kt:{n}:1 'x' is deprecated." for n in range(30)]
+    lines = ["> Task :compileKotlinJvm", *warnings, *warnings, "from the build: /p/out.txt"]
+
+    output, omitted = condense_output(lines, root=Path("/p"))
+    assert output.count("w: src/A.kt") == 10
+    assert output.endswith("from the build: out.txt\n… 50 more Kotlin warnings left out …")
+    assert omitted == 50
+
+    output, _ = condense_output(lines, root=Path("/p"), failed=True)
+    assert "w: " not in output and "from the build" in output
+
+
+def test_gradle_notices_are_dropped():
+    lines = [
+        "Type-safe project accessors is an incubating feature.",
+        "> Task :build-logic:jar UP-TO-DATE",
+        "Deprecated Gradle features were used in this build, making it incompatible with Gradle 10.",
+        "You can use '--warning-mode all' to show the individual deprecation warnings.",
+        "For more on this, please refer to https://docs.gradle.org/9.1.0/userguide/x.html",
+    ]
+    assert condense_output(lines) == ("", 0)
+
+
+def test_summary_of_a_build_script_error():
+    stderr = """* What went wrong:
+Script compilation error:
+
+  Line 12:     explicitApiii()
+               ^ Unresolved reference 'explicitApiii'.
+
+1 error
+
+* Try:
+"""
+    assert extract_error("", stderr).summary == (
+        "Build failed: Script compilation error: Line 12: explicitApiii() "
+        "^ Unresolved reference 'explicitApiii'."
+    )
+
+
+def test_location_of_a_kotlin_native_test(tmp_path: Path):
+    results = tmp_path / "build/test-results/iosSimulatorArm64Test"
+    results.mkdir(parents=True)
+    (results / "TEST-H.xml").write_text(
+        '<testsuite><testcase name="exact" classname="com.a.HostTest"><failure message="m">'
+        "at kfun:kotlin.Error#x(/k/Error.kt:1)\n"
+        "at com.a.HostTest#exact(/p/src/commonTest/kotlin/com/a/HostTest.kt:14)"
+        "</failure></testcase></testsuite>"
+    )
+    url = f"file://{tmp_path}/build/reports/tests/iosSimulatorArm64Test/index.html"
+    [test] = extract_error("", f"See the report at: {url}").failed_tests
+    assert test.location == "HostTest.kt:14"

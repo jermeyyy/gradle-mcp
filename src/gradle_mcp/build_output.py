@@ -16,6 +16,7 @@ MAX_OUTPUT_LINE_CHARS = 500
 MAX_REASON_CHARS = 1000
 MAX_LISTED_ERRORS = 50
 MAX_LISTED_TESTS = 20
+MAX_LISTED_WARNINGS = 10
 
 MAX_TEST_REPORT_BYTES = 20 * 1024 * 1024
 
@@ -205,7 +206,9 @@ def _read_test_report(report: Path) -> list[FailedTest]:
         stack = problem.text or ""
         # The first stack frame inside the test class is where to look
         frame = re.search(
-            rf"at (?:\S+/)?{re.escape(class_name)}[.$][^(\n]*\(([^():\n]+:\d+)\)", stack
+            # Kotlin/Native writes "Class#method(/full/path/File.kt:14)"
+            rf"at (?:\S+/)?{re.escape(class_name)}[.$#][^(\n]*\((?:[^()\n]*/)?([^():/\n]+:\d+)\)",
+            stack,
         )
         message = problem.get("message") or stack.split("\n", 1)[0] or "Test failed"
         failed.append(
@@ -283,16 +286,20 @@ def summarize(
         summary = f"Build failed: {_count(len(failed_tasks), 'task')} failed"
         if details:
             return f"{summary} with {' and '.join(details)}"
-        return f"{summary}: {failed_tasks[0].name}: {_first_line(failed_tasks[0].reason)}"
+        return f"{summary}: {failed_tasks[0].name}: {_headline(failed_tasks[0].reason)}"
     if other_failures:
-        return f"Build failed: {_first_line(other_failures[0])}"
+        return f"Build failed: {_headline(other_failures[0])}"
     if details:
         return f"Build failed: {' and '.join(details)}"
     return "Build failed"
 
 
-def _first_line(text: str) -> str:
-    return shorten(text.strip().split("\n", 1)[0], 300)
+def _headline(text: str) -> str:
+    """The first line of a message, with what follows it if the line only introduces that."""
+    lines = [" ".join(line.split()) for line in text.split("\n") if line.strip()]
+    if lines and lines[0].endswith(":"):
+        return shorten(" ".join(lines[:3]), 300)
+    return shorten(lines[0] if lines else "", 300)
 
 
 def extract_error(
@@ -354,6 +361,10 @@ _NOISE = re.compile(
     r"\d+ actionable tasks?:|"
     rf"{re.escape(_WELCOME_END)}|"
     r"\[Incubating\] Problems report|"
+    r".* is an incubating feature\.$|"
+    r"Deprecated Gradle features were used in this build|"
+    r"You can use '--warning-mode all'|"
+    r"For more on this, please refer to https://docs\.gradle\.org/|"
     # Stack frames inside Gradle, Groovy and the JDK, which hide the few that matter
     r"\s+at (?:org\.gradle\.|org\.codehaus\.groovy\.|groovy\.lang\.|java\.base/|jdk\.)|"
     r"(?:Reusing|Calculating task graph as|Configuration cache entry)\b.*"
@@ -368,15 +379,30 @@ def is_noise(line: str) -> bool:
     return bool(_NOISE.match(line))
 
 
-def condense_output(lines: list[str], max_chars: int = MAX_OUTPUT_CHARS) -> tuple[str, int]:
+def condense_output(
+    lines: list[str],
+    max_chars: int = MAX_OUTPUT_CHARS,
+    root: Path | None = None,
+    failed: bool = False,
+) -> tuple[str, int]:
     """Reduce console output to what the build itself had to say.
 
     Drops Gradle's chatter and the headers of tasks that printed nothing. If the rest is still too
     long, keeps its start and end.
 
+    Args:
+        lines: Console output.
+        max_chars: Maximum length of the result.
+        root: Project directory. Paths inside it are shortened to relative ones.
+        failed: Whether the build failed. Kotlin warnings are left out then.
+
     Returns:
         The condensed output, and how many lines were cut to make it fit.
     """
+    prefix = f"{root.resolve()}/" if root else ""
+    max_warnings = 0 if failed else MAX_LISTED_WARNINGS
+    warnings: set[str] = set()
+    hidden_warnings = 0
     kept: list[str] = []
     header: str | None = None
     skipping: tuple[str, ...] = ()  # Line prefixes that end the block being skipped
@@ -396,13 +422,23 @@ def condense_output(lines: list[str], max_chars: int = MAX_OUTPUT_CHARS) -> tupl
                 kept.append(line)
                 header = None
         elif line and not is_noise(line):
+            if prefix:
+                line = line.replace(f"file://{prefix}", "").replace(prefix, "")
+            if line.startswith("w: "):
+                # A multiplatform build repeats each warning for every target
+                if line in warnings or len(warnings) >= max_warnings:
+                    hidden_warnings += 1
+                    continue
+                warnings.add(line)
             if header:
                 kept.append(header)
                 header = None
             kept.append(shorten(line, MAX_OUTPUT_LINE_CHARS))
 
+    if hidden_warnings:
+        kept.append(f"… {_count(hidden_warnings, 'more Kotlin warning')} left out …")
     if sum(len(line) + 1 for line in kept) <= max_chars:
-        return "\n".join(kept), 0
+        return "\n".join(kept), hidden_warnings
 
     # Failures come last, so the end gets most of the room
     head: list[str] = []
@@ -420,4 +456,4 @@ def condense_output(lines: list[str], max_chars: int = MAX_OUTPUT_CHARS) -> tupl
             break
         tail.append(line)
     omitted = len(kept) - len(head) - len(tail)
-    return "\n".join([*head, f"… {omitted} lines omitted …", *reversed(tail)]), omitted
+    return "\n".join([*head, f"… {omitted} lines omitted …", *reversed(tail)]), omitted + hidden_warnings

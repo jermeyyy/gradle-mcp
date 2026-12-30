@@ -212,6 +212,30 @@ async def test_cancelled_call_stops_gradle(project: Path):
         await _wait_until(lambda: log_store.get_active_builds() == [])
 
 
+async def test_cancel_build_stops_what_a_default_client_leaves_running(project: Path):
+    """FastMCP's client only stops polling when a call that became a task is cancelled."""
+    pid_file = project / "gradlew.pid"
+    async with Client(mcp) as client:
+        call = asyncio.create_task(client.call_tool("run_task", {"task": "slow"}))
+        await _wait_until(lambda: pid_file.exists() and pid_file.read_text().strip())
+        pid = int(pid_file.read_text())
+        call.cancel()
+        result = await client.call_tool("cancel_build", {})
+        assert result.data.startswith("Stopped build_")
+        await _wait_until(lambda: not _is_alive(pid))
+        await _wait_until(lambda: log_store.get_active_builds() == [])
+        assert (await client.call_tool("cancel_build", {})).data == "No build is running."
+        with pytest.raises(ToolError, match="isn't running"):
+            await client.call_tool("cancel_build", {"build_id": "build_0"})
+
+
+async def test_cancelled_build_reports_why_it_failed(project: Path):
+    build = asyncio.create_task(gradle_module.GradleWrapper(str(project)).run_task("slow"))
+    await _wait_until(gradle_module.running_builds)
+    assert await gradle_module.cancel_build(gradle_module.running_builds()[0])
+    assert (await build)["error"].summary == "Task was stopped by cancel_build"
+
+
 async def test_cancel_stops_children_of_a_wrapper_without_exec(project: Path):
     child_file = project / "child.pid"
     build = asyncio.create_task(gradle_module.GradleWrapper(str(project)).run_task("nested"))

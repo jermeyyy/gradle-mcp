@@ -263,6 +263,13 @@ Read or search the full output of one of the last 10 builds, also while it is ru
 
 ---
 
+#### `cancel_build(build_id)`
+Stop a running build and keep its daemon. Without `build_id`, stops the only running build.
+
+Some clients that use MCP background tasks, such as FastMCP's Python client in its default mode, only stop waiting when a call is cancelled. The build then runs on until `cancel_build` or `timeout_seconds` stops it.
+
+---
+
 ### Daemon Management
 
 #### `daemon_status()`
@@ -299,7 +306,7 @@ Get current Gradle configuration including memory settings.
 
 - **Background builds** — `run_task` and `clean` support [MCP background tasks](https://modelcontextprotocol.io/extensions/tasks/overview). A client that supports them gets a task handle at once and polls for status and the result. Other clients wait for the result as before.
 - **Live progress** — Builds report the elapsed time, the number of tasks and the last task Gradle printed, with a heartbeat every 15 seconds during long tasks.
-- **Cancellation** — Cancelling a call or a background task stops Gradle.
+- **Cancellation** — Cancelling a background task stops Gradle, and so does cancelling a call that didn't become a task (otherwise use [`cancel_build`](#cancel_buildbuild_id)).
 - **Tool annotations** — Tools declare whether they are read-only or destructive, so clients can decide when to ask for confirmation.
 - **Build-fixing skill** — `skill://fix-gradle-build/SKILL.md` explains how to diagnose a failing, stuck or slow build with these tools.
 - **Feedback** — Set `GRADLE_MCP_FEEDBACK_FILE` to let agents report missing capabilities and workarounds to a local file.
@@ -371,7 +378,7 @@ else:
 
 - **Separated Cleaning** — The `run_task` tool blocks all cleaning operations (`clean`, `cleanBuild`, etc.). Use the dedicated `clean` tool for artifact removal.
 - **Gradle Wrapper** — Always uses the project's Gradle wrapper for version consistency
-- **No Runaway Builds** — Cancelling a call, reaching its timeout or stopping the server also stops Gradle. If a task ignores the stop request, Gradle ends its daemon after about 10 seconds
+- **No Runaway Builds** — Cancelling a build, reaching its timeout or stopping the server also stops Gradle. If a task ignores the stop request, Gradle ends its daemon after about 10 seconds
 - **Progress Reporting** — Real-time progress via MCP protocol
 
 ### Structured Error Output

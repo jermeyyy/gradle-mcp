@@ -100,6 +100,12 @@ class TestGradleWrapperEnvConfig:
         # Should not raise for test tasks
         wrapper._validate_gradle_args(["--tests", "com.example.MyTest"], tasks=[":module:test"])
 
+    def test_validate_gradle_args_allows_tests_for_kmp_and_android_tasks(self):
+        """Multiplatform and Android modules name their test tasks after the target."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        for task in ("jvmTest", ":core:testDebugUnitTest", ":core:iosSimulatorArm64Test"):
+            wrapper._validate_gradle_args(["--tests", "com.a.B"], [task])
+
     def test_validate_gradle_args_allows_tests_with_equals_syntax(self):
         """--tests=... syntax should also be allowed for test tasks."""
         wrapper = GradleWrapper.__new__(GradleWrapper)

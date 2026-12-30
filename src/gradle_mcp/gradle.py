@@ -130,6 +130,30 @@ def _simple_error(summary: str) -> ErrorInfo:
 _running_processes: set[asyncio.subprocess.Process] = set()
 
 
+# The same for builds only, by build ID, and the builds that cancel_build was called for
+_running_builds: dict[str, asyncio.subprocess.Process] = {}
+_cancelled_builds: set[str] = set()
+
+
+def running_builds() -> list[str]:
+    """IDs of the builds that are running now, oldest first."""
+    return list(_running_builds)
+
+
+async def cancel_build(build_id: str) -> bool:
+    """Stop a running build. The call that started it returns a failed result.
+
+    Returns:
+        False if the build isn't running.
+    """
+    process = _running_builds.get(build_id)
+    if process is None:
+        return False
+    _cancelled_builds.add(build_id)
+    await _terminate_build(process)
+    return True
+
+
 def stop_running_builds() -> None:
     """Stop every Gradle process this server started. Safe to call from a signal handler."""
     for process in list(_running_processes):
@@ -260,6 +284,16 @@ def _group_is_running(process: asyncio.subprocess.Process) -> bool:
         return False
 
 
+async def _wait_for_exit(process: asyncio.subprocess.Process) -> None:
+    """Wait until a process has exited.
+
+    Process.wait() can also wait for the output pipes to close, depending on the platform and the
+    Python version, and a process that the build left behind can hold those open.
+    """
+    while process.returncode is None:
+        await asyncio.sleep(0.05)
+
+
 async def _terminate_build(process: asyncio.subprocess.Process) -> None:
     """Stop an unfinished build and its child processes, first gracefully and then by force."""
     if not _signal_group(process, force=False):
@@ -273,7 +307,7 @@ async def _terminate_build(process: asyncio.subprocess.Process) -> None:
                 _signal_group(process, force=True)
                 break
             await asyncio.sleep(0.05)
-        await process.wait()
+        await _wait_for_exit(process)
 
 
 def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
@@ -622,9 +656,9 @@ class GradleWrapper:
                 # Allow only if the requested tasks include at least one test task
                 if tasks:
                     def _contains_test_task(task_name: str) -> bool:
-                        # consider ":module:test" or "test" as test tasks
-                        parts = task_name.split(":")
-                        return "test" in parts
+                        # "test", ":module:test", and per-target ones such as "jvmTest",
+                        # "testDebugUnitTest" and "iosSimulatorArm64Test"
+                        return "test" in task_name.split(":")[-1].lower()
 
                     if any(_contains_test_task(t) for t in tasks):
                         # If --tests is provided without '=' the next arg is its value
@@ -718,7 +752,7 @@ class GradleWrapper:
             stderr.decode(errors="replace"),
         )
 
-    async def _query(self, args: list[str], failure: str) -> str:
+    async def _query(self, args: list[str]) -> str:
         """Run a Gradle command that lists something, and return its stdout.
 
         Raises:
@@ -728,7 +762,7 @@ class GradleWrapper:
         if code != 0:
             error = extract_error(stdout, stderr, "Gradle failed")
             reasons = error.other_failures or [t.reason for t in error.failed_tasks]
-            raise RuntimeError(f"{failure}: {reasons[0] if reasons else error.summary}")
+            raise RuntimeError(reasons[0] if reasons else error.summary)
         return stdout
 
     async def list_projects(self) -> list[GradleProject]:
@@ -740,7 +774,7 @@ class GradleWrapper:
         Raises:
             RuntimeError: If Gradle command fails.
         """
-        output = await self._query(["projects", "-q"], "Failed to list projects")
+        output = await self._query(["projects", "-q"])
 
         projects = []
         root_added = False
@@ -809,9 +843,7 @@ class GradleWrapper:
         if not is_root:
             validate_task_name(project)
         task_cmd = "tasks" if is_root else f"{project}:tasks"
-        output = await self._query(
-            [task_cmd, "--all"], f"Failed to list tasks for project {project}"
-        )
+        output = await self._query([task_cmd, "--all"])
 
         # Use dict to group tasks by group name, preserving order
         groups: dict[str, list[TaskWithDescription] | list[str]] = {}
@@ -994,7 +1026,9 @@ class GradleWrapper:
         all_lines: deque[str] = deque(maxlen=MAX_KEPT_LINES)
 
         def result(error: ErrorInfo | None) -> dict:
-            output, omitted = condense_output(list(all_lines))
+            output, omitted = condense_output(
+                list(all_lines), root=self.project_root, failed=error is not None
+            )
             return {
                 "success": error is None,
                 "error": error,
@@ -1020,6 +1054,8 @@ class GradleWrapper:
                 env=self._build_execution_environment(),
             )
             _running_processes.add(process)
+            if build_id:
+                _running_builds[build_id] = process
 
             # Notify dashboard that a task started (may have spawned a new daemon)
             if _emit_daemons_changed:
@@ -1051,7 +1087,7 @@ class GradleWrapper:
                 asyncio.create_task(read_stream(process.stderr, stderr_lines, True)),
             ]
             try:
-                await asyncio.wait_for(process.wait(), timeout=timeout or None)
+                await asyncio.wait_for(_wait_for_exit(process), timeout=timeout or None)
             except TimeoutError:
                 message = f"{kind} timed out after {timeout} seconds"
                 logger.warning(f"{message}, terminating process...")
@@ -1062,6 +1098,9 @@ class GradleWrapper:
                 return result(_simple_error(message))
             finished = True
             await asyncio.wait(readers, timeout=OUTPUT_DRAIN_SECONDS)
+
+            if build_id in _cancelled_builds:
+                return result(_simple_error(f"{kind} was stopped by cancel_build"))
 
             if process.returncode == 0:
                 logger.info(f"{kind} {label} completed successfully")
@@ -1092,6 +1131,8 @@ class GradleWrapper:
             for reader in readers:
                 reader.cancel()
             if build_id and _log_store:
+                _running_builds.pop(build_id, None)
+                _cancelled_builds.discard(build_id)
                 _log_store.end_build(build_id)
             if process and _emit_daemons_changed:
                 _emit_daemons_changed()

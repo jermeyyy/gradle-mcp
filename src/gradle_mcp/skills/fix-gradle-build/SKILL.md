@@ -35,7 +35,9 @@ such as `:app:test`.
 2. Call `daemon_status`. Many busy daemons compete for memory. `recently_stopped` says why a daemon
    ended, such as running out of memory.
 3. Call `get_gradle_config` and check the `-Xmx` value in `jvm_args`.
-4. Call `stop_daemon` only if the daemons are stuck, because it also ends builds that others run on
+4. Call `cancel_build` to stop one build. Do this too after a `run_task` call was cancelled, because the
+   build may still be running and hold locks that the next build waits for.
+5. Call `stop_daemon` only if the daemons are stuck, because it also ends builds that others run on
    this machine.
 
 ## Results look out of date
