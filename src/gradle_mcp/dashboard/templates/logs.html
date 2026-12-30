@@ -150,7 +150,8 @@
 <script>
     // Socket.IO connection
     const socket = io();
-    let logs = [];
+    const MAX_ROWS = {{ page_size }};
+    let lastLogId = 0;
 
     // Connection handlers
     socket.on('connect', () => {
@@ -159,25 +160,19 @@
     });
 
     // Handle full logs update
-    socket.on('logs_update', (data) => {
-        logs = data;
-        renderLogs(logs);
+    socket.on('logs_update', (entries) => {
+        document.getElementById('log-container').replaceChildren();
+        lastLogId = 0;
+        appendLogs(entries);
     });
 
-    // Handle new individual log entry (real-time)
-    socket.on('new_log', (entry) => {
-        logs.push(entry);
-        // Keep only last 500 logs
-        if (logs.length > 500) {
-            logs = logs.slice(-500);
-        }
-        appendLog(entry);
-    });
+    // Handle a batch of new log entries (real-time)
+    socket.on('new_logs', appendLogs);
 
     // Handle logs cleared
     socket.on('logs_cleared', () => {
-        logs = [];
-        renderLogs(logs);
+        document.getElementById('log-container').replaceChildren();
+        appendLogs([]);
     });
 
     // Clear logs
@@ -190,65 +185,43 @@
         }
     }
 
-    // Append a single log entry (for real-time updates)
-    function appendLog(log) {
+    // Add entries below the existing ones and drop the oldest rows above MAX_ROWS
+    function appendLogs(entries) {
         const container = document.getElementById('log-container');
-        const countEl = document.getElementById('log-count');
-        const autoScroll = document.getElementById('auto-scroll').checked;
 
-        countEl.textContent = `${logs.length} entries`;
-
-        // Remove empty state if present
-        const emptyState = container.querySelector('.log-empty');
-        if (emptyState) {
-            container.innerHTML = '';
+        // The full update and the first batch after it can overlap
+        entries = entries.filter(entry => entry.id > lastLogId).slice(-MAX_ROWS);
+        if (entries.length > 0) {
+            lastLogId = entries[entries.length - 1].id;
+            container.querySelector('.log-empty')?.remove();
+            container.insertAdjacentHTML('beforeend', entries.map(renderLog).join(''));
+            while (container.childElementCount > MAX_ROWS) {
+                container.firstElementChild.remove();
+            }
         }
 
-        const logDiv = document.createElement('div');
-        logDiv.className = 'log-entry';
-        logDiv.innerHTML = `
-            <span class="log-timestamp">${formatTimestamp(log.timestamp)}</span>
-            <span class="log-level log-level-${log.level.toLowerCase()}">${log.level}</span>
-            <span class="log-message">${escapeHtml(log.message)}</span>
-        `;
-        container.appendChild(logDiv);
+        const rows = container.querySelectorAll('.log-entry').length;
+        document.getElementById('log-count').textContent = `${rows} entries`;
 
-        if (autoScroll) {
-            container.scrollTop = container.scrollHeight;
-        }
-    }
-
-    // Render all log entries
-    function renderLogs(logs) {
-        const container = document.getElementById('log-container');
-        const countEl = document.getElementById('log-count');
-        const autoScroll = document.getElementById('auto-scroll').checked;
-
-        countEl.textContent = `${logs.length} entries`;
-
-        if (logs.length === 0) {
+        if (rows === 0) {
             container.innerHTML = `
                 <div class="log-empty">
                     <p><span class="icon icon-empty"></span> No logs available</p>
                     <p class="text-small mt-2">Logs will appear here as the daemon processes tasks</p>
                 </div>
             `;
-            return;
-        }
-
-        const html = logs.map(log => `
-            <div class="log-entry">
-                <span class="log-timestamp">${formatTimestamp(log.timestamp)}</span>
-                <span class="log-level log-level-${log.level.toLowerCase()}">${log.level}</span>
-                <span class="log-message">${escapeHtml(log.message)}</span>
-            </div>
-        `).join('');
-
-        container.innerHTML = html;
-
-        if (autoScroll) {
+        } else if (document.getElementById('auto-scroll').checked) {
             container.scrollTop = container.scrollHeight;
         }
+    }
+
+    // HTML of one log entry
+    function renderLog(log) {
+        return `<div class="log-entry">
+            <span class="log-timestamp">${formatTimestamp(log.timestamp)}</span>
+            <span class="log-level log-level-${log.level.toLowerCase()}">${log.level}</span>
+            <span class="log-message">${escapeHtml(log.message)}</span>
+        </div>`;
     }
 
     // Format ISO timestamp to time only
