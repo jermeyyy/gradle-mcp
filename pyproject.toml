@@ -22,6 +22,7 @@ classifiers = [
 dependencies = [
     "fastmcp[tasks]>=4.2.12,<5",
     "pydantic>=2.12",
+    "defusedxml>=0.7.1",
     "flask>=3.0.0",
     "flask-socketio>=5.5.1",
 ]

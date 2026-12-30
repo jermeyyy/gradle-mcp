@@ -119,6 +119,16 @@ def test_results_of_an_earlier_build_are_ignored(tmp_path: Path):
     assert extract_error("", stderr, started_at=report.stat().st_mtime + 60).failed_tests == []
 
 
+def test_results_that_declare_entities_are_skipped(tmp_path: Path):
+    """The files come from the project being built, so they must not be able to exhaust memory."""
+    results = tmp_path / "build/test-results/test"
+    results.mkdir(parents=True)
+    entities = '<!DOCTYPE t [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;">]>'
+    (results / "TEST-Bad.xml").write_text(JUNIT_XML.replace("<testsuite", entities + "<testsuite", 1))
+    stderr = f"See the report at: file://{tmp_path}/build/reports/tests/test/index.html"
+    assert extract_error("", stderr).failed_tests == []
+
+
 def test_failure_outside_a_task():
     stderr = """
 FAILURE: Build failed with an exception.

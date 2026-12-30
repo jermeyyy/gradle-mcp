@@ -1,11 +1,13 @@
 """Turns Gradle's console output into something an agent can act on."""
 
 import re
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+from xml.etree.ElementTree import ParseError
 
+import defusedxml.ElementTree as ET
+from defusedxml import DefusedXmlException
 from pydantic import BaseModel
 
 # Limits that keep a tool result small. The full output stays available in the build log.
@@ -236,7 +238,7 @@ def find_failed_tests(output: str, started_at: float = 0) -> list[FailedTest]:
                 # Some file systems store whole seconds only
                 if stat.st_mtime >= started_at - 2 and stat.st_size <= MAX_TEST_REPORT_BYTES:
                     failed += _read_test_report(report)
-            except (OSError, ET.ParseError):
+            except (OSError, ParseError, DefusedXmlException):
                 continue
     if failed:
         return failed
