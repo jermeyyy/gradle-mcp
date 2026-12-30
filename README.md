@@ -8,7 +8,7 @@
 
 **A Model Context Protocol (MCP) server for seamless Gradle integration with AI assistants**
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![FastMCP 2.0+](https://img.shields.io/badge/FastMCP-2.0+-purple.svg)](https://github.com/jlowin/fastmcp)
 
@@ -75,7 +75,7 @@ The logs viewer offers:
 
 ### Requirements
 
-- **Python 3.10+**
+- **Python 3.11+**
 - **Gradle project** with wrapper (`gradlew` / `gradlew.bat`)
 - **MCP-compatible client** (e.g., Claude Desktop, Cursor, VS Code with Copilot)
 
@@ -157,6 +157,7 @@ Your AI assistant can now execute Gradle commands:
 | `GRADLE_WRAPPER` | Path to Gradle wrapper script | Auto-detected |
 | `GRADLE_OPTS` | JVM options for Gradle client | — |
 | `JAVA_OPTS` | General Java options | — |
+| `GRADLE_MCP_FEEDBACK_FILE` | If set, agents get a `submit_feedback` tool, and each report is appended to this file as a JSON line | — (tool is off) |
 
 ### Example Configuration
 
@@ -254,6 +255,17 @@ Get current Gradle configuration including memory settings.
 - `max_workers` — Maximum worker count
 - `distribution_url` — Gradle distribution URL
 - `gradle_version` — Gradle version
+
+---
+
+### Features for agents
+
+- **Background builds** — `run_task` and `clean` support [MCP background tasks](https://modelcontextprotocol.io/extensions/tasks/overview). A client that supports them gets a task handle at once and polls for status and the result. Other clients wait for the result as before.
+- **Live progress** — Builds report the current Gradle task, and send a heartbeat every 15 seconds when one task runs for long.
+- **Cancellation** — Cancelling a call or a background task stops Gradle.
+- **Tool annotations** — Tools declare whether they are read-only or destructive, so clients can decide when to ask for confirmation.
+- **Build-fixing skill** — `skill://fix-gradle-build/SKILL.md` explains how to diagnose a failing, stuck or slow build with these tools.
+- **Feedback** — Set `GRADLE_MCP_FEEDBACK_FILE` to let agents report missing capabilities and workarounds to a local file.
 
 ---
 

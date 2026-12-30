@@ -1,0 +1,41 @@
+---
+name: fix-gradle-build
+description: Diagnose and fix a failing, hanging or slow Gradle build with the gradle-mcp tools. Use when run_task returns success=false, or when a build stalls or runs out of memory.
+---
+# Fix a Gradle build
+
+Use the gradle-mcp tools for every step. Don't run `./gradlew` in a shell.
+
+## The build fails
+
+1. Read `error` in the `run_task` result. `failed_tasks` names what broke, and
+   `compilation_errors` gives the file, line and message of each compiler error.
+2. If there are compilation errors, fix the first one in each file, because later errors often
+   follow from it.
+3. If `compilation_errors` is empty, the cause isn't a Kotlin compiler error, and the result doesn't
+   carry Gradle's raw output. For a test task, read the module's `build/test-results/` or
+   `build/reports/tests/`. For anything else, read the build script of the failed task's module, and
+   point the user to the logs page of the web dashboard, which shows the full output.
+4. Verify by running only the failed task, such as `:app:compileKotlin`. That is faster than a
+   full `build`. For one test, use `args=["--tests", "com.example.MyTest"]`.
+5. When that task passes, run the task that was asked for originally.
+
+To see every failure in one run, pass `args=["--continue"]`.
+
+## The task isn't found
+
+Call `list_projects`, then `list_project_tasks` with the project's path. Use the qualified name,
+such as `:app:test`.
+
+## The build is stuck, slow or out of memory
+
+1. Progress that repeats the same task with a growing time means that task is still working. Wait for it.
+2. Call `daemon_status`. Many busy daemons compete for memory.
+3. Call `get_gradle_config` and check the `-Xmx` value in `jvm_args`.
+4. Call `stop_daemon` only if the daemons are stuck, because it also ends builds that others run on
+   this machine.
+
+## Results look out of date
+
+Run the task again with `args=["--rerun-tasks"]` first. Use the `clean` tool only if that doesn't help,
+because the next build then starts from nothing.

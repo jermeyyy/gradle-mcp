@@ -1,13 +1,13 @@
 # Code Style and Conventions
 
 ## Python Version
-- Minimum Python 3.10 required
+- Minimum Python 3.11 required
 - Uses modern Python features (type hints, walrus operator, etc.)
 
 ## Formatting
 - **Black** for code formatting
 - Line length: 100 characters
-- Target version: py310
+- Target version: py311
 
 ## Linting
 - **Ruff** for linting
@@ -27,7 +27,7 @@
 - `disallow_untyped_defs = true`
 - `disallow_incomplete_defs = true`
 - Use `Optional[T]` for nullable types
-- Use `list[T]` instead of `List[T]` (Python 3.10+)
+- Use `list[T]` instead of `List[T]` (Python 3.11+)
 
 ## Docstrings
 - Google-style docstrings
