@@ -5,6 +5,7 @@ import codecs
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -116,6 +117,9 @@ DAEMON_COMMAND_TIMEOUT_SECONDS = 60
 PROGRESS_INTERVAL_SECONDS = 1.0
 PROGRESS_HEARTBEAT_SECONDS = 15.0
 
+# How long a cancelled or timed-out build gets to stop before it is killed
+TERMINATE_GRACE_SECONDS = 5.0
+
 
 def _simple_error(summary: str) -> ErrorInfo:
     """Build an ErrorInfo that has only a summary."""
@@ -129,10 +133,7 @@ _running_processes: set[asyncio.subprocess.Process] = set()
 def stop_running_builds() -> None:
     """Stop every Gradle process this server started. Safe to call from a signal handler."""
     for process in list(_running_processes):
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
+        _signal_group(process, force=False)
 
 
 async def _read_lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
@@ -217,19 +218,62 @@ async def _report_progress(ctx: "Context", progress: BuildProgress) -> None:
         await asyncio.sleep(PROGRESS_INTERVAL_SECONDS)
 
 
-async def _terminate_process(process: asyncio.subprocess.Process) -> None:
-    """Stop a process if it still runs, first gracefully and then by force."""
-    if process.returncode is not None:
+def _signal_group(process: asyncio.subprocess.Process, force: bool) -> bool:
+    """Signal a build's process group.
+
+    The group holds the wrapper and any children it started. Gradle daemons detach into their own
+    session, so they and other builds are not affected.
+
+    Args:
+        process: Process started with start_new_session=True, so its PID is the group ID.
+        force: Kill instead of asking the processes to stop.
+
+    Returns:
+        True if the group still had running processes.
+    """
+    if sys.platform == "win32":
+        if process.returncode is not None:
+            return False
+        if force:
+            process.kill()
+        else:
+            process.terminate()
+        return True
+    try:
+        os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        return True
+    except (ProcessLookupError, PermissionError):
+        # macOS answers with a permission error when only exited processes are left
+        return False
+
+
+def _group_is_running(process: asyncio.subprocess.Process) -> bool:
+    """Check whether a build's wrapper or any of its children still runs."""
+    if process.returncode is None:
+        return True
+    if sys.platform == "win32":
+        return False
+    try:
+        os.killpg(process.pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+async def _terminate_build(process: asyncio.subprocess.Process) -> None:
+    """Stop an unfinished build and its child processes, first gracefully and then by force."""
+    if not _signal_group(process, force=False):
         return
-    process.terminate()
     # Shielded, because the surrounding call may already be cancelled
     with anyio.CancelScope(shield=True):
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except TimeoutError:
-            logger.warning("Process did not terminate gracefully, killing...")
-            process.kill()
-            await process.wait()
+        deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+        while _group_is_running(process):
+            if time.monotonic() >= deadline:
+                logger.warning("Process did not terminate gracefully, killing...")
+                _signal_group(process, force=True)
+                break
+            await asyncio.sleep(0.05)
+        await process.wait()
 
 
 def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
@@ -652,17 +696,21 @@ class GradleWrapper:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
             env=self._build_execution_environment(),
         )
         _running_processes.add(process)
+        finished = False
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+            finished = True
         except TimeoutError:
             raise RuntimeError(
                 f"gradlew {' '.join(args)} timed out after {timeout:g} seconds"
             ) from None
         finally:
-            await _terminate_process(process)
+            if not finished:
+                await _terminate_build(process)
             _running_processes.discard(process)
         return (
             process.returncode or 0,
@@ -958,6 +1006,7 @@ class GradleWrapper:
         readers: list[asyncio.Task[None]] = []
         reporter: asyncio.Task[None] | None = None
         process: asyncio.subprocess.Process | None = None
+        finished = False
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -966,6 +1015,8 @@ class GradleWrapper:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                # Own process group, so that stopping the build also stops the wrapper's children
+                start_new_session=True,
                 env=self._build_execution_environment(),
             )
             _running_processes.add(process)
@@ -1006,9 +1057,10 @@ class GradleWrapper:
                 logger.warning(f"{message}, terminating process...")
                 if daemon_monitor:
                     daemon_monitor.add_log("gradle", message, "ERROR")
-                await _terminate_process(process)
+                await _terminate_build(process)
                 await asyncio.wait(readers, timeout=OUTPUT_DRAIN_SECONDS)
                 return result(_simple_error(message))
+            finished = True
             await asyncio.wait(readers, timeout=OUTPUT_DRAIN_SECONDS)
 
             if process.returncode == 0:
@@ -1034,7 +1086,8 @@ class GradleWrapper:
             if reporter:
                 reporter.cancel()
             if process:
-                await _terminate_process(process)
+                if not finished:
+                    await _terminate_build(process)
                 _running_processes.discard(process)
             for reader in readers:
                 reader.cancel()
