@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from gradle_mcp.dashboard import DaemonMonitor, DashboardServer
 from gradle_mcp.gradle import GradleWrapper
+from gradle_mcp.safety import redact_command
 
 # Re-export error models for external use
 from gradle_mcp.gradle import CompilationError, FailedTask, ErrorInfo  # noqa: F401
@@ -40,6 +41,8 @@ Use these tools instead of running `./gradlew` or `gradle` commands directly in 
 - `run_task` and `clean` report progress while they run. Long silent stretches are normal
 - Clients that support MCP background tasks can run `run_task` and `clean` in the background
 - When a build fails, follow the `fix-gradle-build` skill (`skill://fix-gradle-build/SKILL.md`)
+- Pass project properties in args as '-Pname=value'. '-D' accepts common Gradle switches such as
+  '-Dorg.gradle.caching=true'. Unsafe names and values are rejected with an explanation
 
 ## Available Tools
 
@@ -91,6 +94,8 @@ The following environment variables are supported:
 - `GRADLE_OPTS`: JVM options for the Gradle client (passed to Gradle automatically)
 - `JAVA_OPTS`: General Java options (may affect Gradle execution)
 - `GRADLE_MCP_FEEDBACK_FILE`: If set, adds a `submit_feedback` tool that appends reports to this file
+- `GRADLE_MCP_ALLOWED_PROJECT_PROPERTIES`: Extra `-P` names to allow, comma-separated (`name` or `prefix.*`)
+- `GRADLE_MCP_ALLOWED_SYSTEM_PROPERTIES`: Extra `-D` names to allow, comma-separated (`name` or `prefix.*`)
 """
 
 # Initialize FastMCP server
@@ -381,7 +386,9 @@ async def run_task(
     Args:
         task: Task(s) to run. Single task, space-separated tasks, or list of tasks.
               Examples: 'build', ':app:build :core:build', [':core:build', ':app:assemble'].
-        args: Optional Gradle arguments (e.g., ['--info', '-x', 'test']).
+        args: Optional Gradle arguments (e.g., ['--info', '-x', 'test', '-Pflavor=paid']).
+              '-P' accepts the project's own properties with plain values.
+              '-D' accepts common Gradle switches and names the server's owner has allowed.
 
     Returns:
         TaskResult with success status and error message if failed.
@@ -395,7 +402,7 @@ async def run_task(
         task_str = ", ".join(tasks)
 
         if ctx:
-            await ctx.info(f"Running task(s): {task_str}" + (f" with args: {args}" if args else ""))
+            await ctx.info(f"Running task(s): {task_str}" + (f" with args: {redact_command(args)}" if args else ""))
 
         gradle = _get_gradle_wrapper(ctx)
         daemon_monitor = _get_daemon_monitor()

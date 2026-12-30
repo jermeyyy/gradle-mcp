@@ -46,35 +46,6 @@ class TestArgumentValidation:
             with pytest.raises(ValueError, match="not allowed due to security concerns"):
                 wrapper._validate_gradle_args(args)
     
-    def test_dangerous_project_prop_blocked(self):
-        """Test that -P/--project-prop is blocked."""
-        wrapper = GradleWrapper.__new__(GradleWrapper)
-        
-        dangerous_args = [
-            ['--project-prop', 'key=value'],
-            ['--project-prop=key=value'],
-            ['-P', 'key=value'],
-            ['-Pkey=value'],
-        ]
-        
-        for args in dangerous_args:
-            with pytest.raises(ValueError, match="not allowed due to security concerns"):
-                wrapper._validate_gradle_args(args)
-    
-    def test_dangerous_system_prop_blocked(self):
-        """Test that -D is blocked."""
-        wrapper = GradleWrapper.__new__(GradleWrapper)
-        
-        dangerous_args = [
-            ['-D', 'prop=value'],
-            ['-Dprop=value'],
-            ['--system-prop', 'prop=value'],
-        ]
-        
-        for args in dangerous_args:
-            with pytest.raises(ValueError, match="not allowed due to security concerns"):
-                wrapper._validate_gradle_args(args)
-    
     def test_dangerous_settings_file_blocked(self):
         """Test that -c/--settings-file is blocked."""
         wrapper = GradleWrapper.__new__(GradleWrapper)
@@ -165,6 +136,10 @@ class TestArgumentValidation:
             ['--some-unknown-flag'],
             ['--random-option=value'],
             ['-z'],
+            # Daemon commands, not build options. --foreground never returns.
+            ['--foreground'],
+            ['--stop'],
+            ['--status'],
         ]
         
         for args in unknown_args:

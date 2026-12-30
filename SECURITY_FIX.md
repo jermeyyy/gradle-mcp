@@ -1,5 +1,7 @@
 # Security Fix: Command Injection Vulnerability (CVE-2025-XXXX)
 
+> **Update:** `-P` and `-D` are now accepted after checks on each name and value. See `src/gradle_mcp/safety.py` and "Passing `-P` and `-D`" in the README. Task names and project paths can no longer carry Gradle options, which had bypassed the checks below. The sections below describe the original 2025 fix, which blocked `-P` and `-D` completely.
+
 ## Vulnerability Summary
 
 **Severity**: Critical (Initial), High (Follow-up)  
