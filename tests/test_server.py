@@ -30,6 +30,10 @@ case "$*" in
     echo "BUILD FAILED" >&2; exit 1 ;;
   *longline*) head -c 200000 /dev/zero | tr '\\0' 'x'; echo; exit 0 ;;
   *stdin*) cat; exit 0 ;;
+  *leaves*) sleep 30 & echo "left a child"; exit 0 ;;
+  *noisy*) seq -f "line %g" 1 3000; exit 0 ;;
+  *--status*) echo "   PID STATUS   INFO"; echo " $$ IDLE     8.14"
+    echo " 7 STOPPED  (after running out of JVM memory)" ;;
   *--stop*) echo "cannot stop" >&2; exit 1 ;;
   *projects*) sleep 1; echo "Root project 'demo'"; echo "+--- Project ':app'" ;;
   *) echo "> Task :app:one"; sleep 0.3; echo "> Task :app:two"; sleep 0.3 ;;
@@ -73,6 +77,7 @@ async def test_tools_describe_their_effects():
         "list_project_tasks",
         "daemon_status",
         "get_gradle_config",
+        "get_build_log",
     }
     assert tools["clean"].annotations.destructive_hint
     assert "description" in tools["run_task"].input_schema["properties"]["task"]
@@ -146,6 +151,47 @@ async def test_long_output_line_does_not_fail_the_build(project: Path):
     assert result.data.success
 
 
+async def test_output_is_short_but_the_full_log_can_be_read(project: Path):
+    async with Client(mcp) as client:
+        result = (await client.call_tool("run_task", {"task": "noisy"})).structured_content
+        assert result["output"].startswith("line 1\n") and result["output"].endswith("line 3000")
+        assert len(result["output"]) < 5000
+        assert result["omitted_lines"] > 2000
+
+        async def read(**arguments) -> list[str]:
+            arguments = {"build_id": result["build_id"], **arguments}
+            return (await client.call_tool("get_build_log", arguments)).structured_content["lines"]
+
+        assert await read(start_line=1500, max_lines=2) == ["1500: line 1500", "1501: line 1501"]
+        assert await read(contains="LINE 2999") == ["2999: line 2999"]
+        assert await read(max_lines=1) == ["3000: line 3000"]
+        with pytest.raises(ToolError, match="Only the last 10 builds"):
+            await read(build_id="build_0")
+
+
+async def test_process_left_behind_does_not_hang_the_build(project: Path):
+    async with Client(mcp) as client:
+        started = time.monotonic()
+        result = await client.call_tool("run_task", {"task": "leaves"})
+    assert time.monotonic() - started < 10
+    assert result.data.success
+    assert result.data.output == "left a child"
+
+
+async def test_daemon_status_separates_stopped_daemons(project: Path):
+    async with Client(mcp) as client:
+        status = (await client.call_tool("daemon_status", {})).structured_content
+    assert status["running"]
+    assert [d["gradle_version"] for d in status["daemons"]] == ["8.14"]
+    assert status["recently_stopped"] == [{"pid": "7", "reason": "after running out of JVM memory"}]
+
+
+async def test_run_task_timeout(project: Path):
+    async with Client(mcp) as client:
+        result = await client.call_tool("run_task", {"task": "slow", "timeout_seconds": 1})
+    assert result.structured_content["error"]["summary"] == "Task timed out after 1 seconds"
+
+
 async def test_listing_projects_does_not_block_other_calls(project: Path):
     async with Client(mcp) as client:
         listing = asyncio.create_task(client.call_tool("list_projects", {}))
@@ -164,6 +210,30 @@ async def test_cancelled_call_stops_gradle(project: Path):
         call.cancel()
         await _wait_until(lambda: not _is_alive(pid))
         await _wait_until(lambda: log_store.get_active_builds() == [])
+
+
+async def test_cancel_build_stops_what_a_default_client_leaves_running(project: Path):
+    """FastMCP's client only stops polling when a call that became a task is cancelled."""
+    pid_file = project / "gradlew.pid"
+    async with Client(mcp) as client:
+        call = asyncio.create_task(client.call_tool("run_task", {"task": "slow"}))
+        await _wait_until(lambda: pid_file.exists() and pid_file.read_text().strip())
+        pid = int(pid_file.read_text())
+        call.cancel()
+        result = await client.call_tool("cancel_build", {})
+        assert result.data.startswith("Stopped build_")
+        await _wait_until(lambda: not _is_alive(pid))
+        await _wait_until(lambda: log_store.get_active_builds() == [])
+        assert (await client.call_tool("cancel_build", {})).data == "No build is running."
+        with pytest.raises(ToolError, match="isn't running"):
+            await client.call_tool("cancel_build", {"build_id": "build_0"})
+
+
+async def test_cancelled_build_reports_why_it_failed(project: Path):
+    build = asyncio.create_task(gradle_module.GradleWrapper(str(project)).run_task("slow"))
+    await _wait_until(gradle_module.running_builds)
+    assert await gradle_module.cancel_build(gradle_module.running_builds()[0])
+    assert (await build)["error"].summary == "Task was stopped by cancel_build"
 
 
 async def test_cancel_stops_children_of_a_wrapper_without_exec(project: Path):
@@ -256,6 +326,25 @@ def test_stdout_carries_only_protocol_messages(project: Path):
         watchdog.cancel()
         process.kill()
         process.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_stopping_the_server_stops_gradle(project: Path):
+    code = (
+        "import asyncio\nfrom gradle_mcp import server\n"
+        "server._stop_builds_on_signal()\n"
+        "asyncio.run(server._get_gradle_wrapper().run_task('slow'))\n"
+    )
+    process = subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.DEVNULL)
+    pid_file = project / "gradlew.pid"
+    deadline = time.monotonic() + 20
+    while not (pid_file.exists() and pid_file.read_text().strip()):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    process.terminate()
+    assert process.wait(10) != 0
+    # Once stopped, Gradle can stay visible until init collects the orphan
+    asyncio.run(_wait_until(lambda: not _is_alive(int(pid_file.read_text()))))
 
 
 def test_feedback_is_saved_when_enabled(tmp_path: Path):

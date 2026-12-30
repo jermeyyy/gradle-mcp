@@ -100,6 +100,12 @@ class TestGradleWrapperEnvConfig:
         # Should not raise for test tasks
         wrapper._validate_gradle_args(["--tests", "com.example.MyTest"], tasks=[":module:test"])
 
+    def test_validate_gradle_args_allows_tests_for_kmp_and_android_tasks(self):
+        """Multiplatform and Android modules name their test tasks after the target."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        for task in ("jvmTest", ":core:testDebugUnitTest", ":core:iosSimulatorArm64Test"):
+            wrapper._validate_gradle_args(["--tests", "com.a.B"], [task])
+
     def test_validate_gradle_args_allows_tests_with_equals_syntax(self):
         """--tests=... syntax should also be allowed for test tasks."""
         wrapper = GradleWrapper.__new__(GradleWrapper)
@@ -226,56 +232,15 @@ class TestGradlePropertiesReading:
 class TestEnvironmentHandling:
     """Test suite for environment variable handling."""
 
-    def test_build_execution_environment_includes_gradle_opts(self, tmp_path):
-        """Test that JVM args from gradle.properties are added to GRADLE_OPTS."""
-        # Create gradle.properties with org.gradle.jvmargs
-        props_file = tmp_path / "gradle.properties"
-        props_file.write_text("org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m\n")
-        
-        # Create a fake gradlew script
-        gradlew = tmp_path / "gradlew"
-        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
-        gradlew.chmod(0o755)
-        
-        wrapper = GradleWrapper(str(tmp_path))
-        
-        # Clear GRADLE_OPTS if present
-        import os
-        original_opts = os.environ.pop("GRADLE_OPTS", None)
-        
-        try:
-            # Call _build_execution_environment()
-            env = wrapper._build_execution_environment()
-            
-            # Verify GRADLE_OPTS includes the jvm args
-            assert "GRADLE_OPTS" in env
-            assert "-Xmx2g" in env["GRADLE_OPTS"]
-            assert "-XX:MaxMetaspaceSize=512m" in env["GRADLE_OPTS"]
-        finally:
-            # Restore original
-            if original_opts:
-                os.environ["GRADLE_OPTS"] = original_opts
-
-    def test_build_execution_environment_merges_existing_opts(self, tmp_path, monkeypatch):
-        """Test that existing GRADLE_OPTS are preserved and merged."""
-        # Set GRADLE_OPTS in environment
+    def test_daemon_jvm_args_are_not_given_to_the_client(self, tmp_path, monkeypatch):
+        """Gradle applies org.gradle.jvmargs to the daemon. The client must not get them too."""
+        (tmp_path / "gradle.properties").write_text("org.gradle.jvmargs=-Xmx2g\n")
+        (tmp_path / "gradlew").touch()
         monkeypatch.setenv("GRADLE_OPTS", "-Xms512m")
-        
-        # Create gradle.properties with jvm args
-        props_file = tmp_path / "gradle.properties"
-        props_file.write_text("org.gradle.jvmargs=-Xmx2g\n")
-        
-        # Create a fake gradlew script
-        gradlew = tmp_path / "gradlew"
-        gradlew.write_text("#!/bin/bash\necho 'fake gradlew'")
-        gradlew.chmod(0o755)
-        
-        wrapper = GradleWrapper(str(tmp_path))
-        env = wrapper._build_execution_environment()
-        
-        # Verify both are in final GRADLE_OPTS
-        assert "-Xms512m" in env["GRADLE_OPTS"]
-        assert "-Xmx2g" in env["GRADLE_OPTS"]
+
+        env = GradleWrapper(str(tmp_path))._build_execution_environment()
+
+        assert env["GRADLE_OPTS"] == "-Xms512m"
 
     def test_build_execution_environment_sets_gradle_user_home(self, tmp_path, monkeypatch):
         """Test that GRADLE_USER_HOME is set if not present."""
