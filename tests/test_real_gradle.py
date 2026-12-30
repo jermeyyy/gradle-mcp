@@ -2,6 +2,7 @@
 
 import asyncio
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -31,10 +32,13 @@ def project(tmp_path_factory: pytest.TempPathFactory):
     wrapper.chmod(0o755)
     (root / "settings.gradle").write_text("rootProject.name = 'demo'\n")
     (root / "build.gradle").write_text(BUILD_SCRIPT)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
     # A daemon with options that only one process can have, see _build_execution_environment
     (root / "gradle.properties").write_text(
         "org.gradle.jvmargs=-Xmx512m "
-        "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:50557\n"
+        f"-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:{port}\n"
     )
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("GRADLE_USER_HOME", str(root / "home"))
