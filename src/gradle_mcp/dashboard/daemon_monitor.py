@@ -1,7 +1,10 @@
 """Daemon monitoring module for tracking Gradle daemons and sessions."""
 
 import asyncio
+import os
+import signal
 import subprocess
+import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -9,6 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
+
+from gradle_mcp.daemons import parse_daemon_status
+
+# `gradlew --status` starts a JVM, so callers within this time share one answer
+STATUS_CACHE_SECONDS = 2.0
 
 
 @dataclass
@@ -69,6 +77,9 @@ class DaemonMonitor:
         self._sessions: dict[str, DaemonSession] = {}
         self._daemon_logs: dict[str, deque] = {}  # pid -> logs
         self._lock = Lock()
+        self._status_lock = Lock()
+        self._status: list[DaemonInfo] = []
+        self._status_time: float | None = None
 
     def _find_wrapper_script(self) -> Path:
         """Find the Gradle wrapper script.
@@ -79,7 +90,7 @@ class DaemonMonitor:
         Raises:
             FileNotFoundError: If Gradle wrapper is not found.
         """
-        gradle_wrapper = self.project_root / "gradlew"
+        gradle_wrapper = Path(os.getenv("GRADLE_WRAPPER") or self.project_root / "gradlew")
         if not gradle_wrapper.exists():
             raise FileNotFoundError(
                 f"Gradle wrapper not found at {gradle_wrapper}. "
@@ -87,14 +98,25 @@ class DaemonMonitor:
             )
         return gradle_wrapper
 
-    def get_daemons(self) -> list[DaemonInfo]:
+    def get_daemons(self, fresh: bool = False) -> list[DaemonInfo]:
         """Get list of running Gradle daemons.
 
-        Parses the output of `gradlew --status` to extract daemon information.
+        Args:
+            fresh: Ask Gradle again, even if it answered a moment ago.
 
         Returns:
             List of DaemonInfo objects describing running daemons.
         """
+        with self._status_lock:
+            now = time.monotonic()
+            expired = self._status_time is None or now - self._status_time > STATUS_CACHE_SECONDS
+            if fresh or expired:
+                self._status = self._read_daemons()
+                self._status_time = time.monotonic()
+            return list(self._status)
+
+    def _read_daemons(self) -> list[DaemonInfo]:
+        """Parse the output of `gradlew --status`."""
         try:
             wrapper_script = self._find_wrapper_script()
             result = subprocess.run(
@@ -106,44 +128,16 @@ class DaemonMonitor:
                 timeout=30,
             )
 
-            daemons: list[DaemonInfo] = []
-            output = result.stdout
-
-            if output:
-                for line in output.split("\n"):
-                    line = line.strip()
-                    # Skip header, empty lines, and info messages
-                    if not line or line.startswith("PID") or line.startswith("-"):
-                        continue
-                    if line.startswith("No Gradle") or line.startswith("Only Daemons"):
-                        continue
-
-                    # Parse daemon status line
-                    # Format: "   12345 IDLE     8.5"
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[0].isdigit():
-                        pid = parts[0]
-                        status = parts[1].upper() if len(parts) > 1 else "UNKNOWN"
-                        
-                        # Only include IDLE and BUSY daemons (active daemons)
-                        # Skip STOPPED, STOPPING, or other non-active states
-                        if status not in ("IDLE", "BUSY"):
-                            continue
-                        
-                        gradle_version = parts[2] if len(parts) > 2 else None
-                        
-                        # Validate gradle_version looks like a version number
-                        if gradle_version and not gradle_version[0].isdigit():
-                            gradle_version = None
-
-                        daemon = DaemonInfo(
-                            pid=pid,
-                            status=status,
-                            gradle_version=gradle_version,
-                            last_activity=datetime.now(),
-                        )
-                        daemons.append(daemon)
-
+            daemons = [
+                DaemonInfo(
+                    pid=d.pid,
+                    status=d.status,
+                    gradle_version=d.gradle_version,
+                    last_activity=datetime.now(),
+                )
+                for d in parse_daemon_status(result.stdout)
+                if d.is_running
+            ]
             return daemons
 
         except FileNotFoundError:
@@ -265,9 +259,10 @@ class DaemonMonitor:
             wrapper_script = self._find_wrapper_script()
 
             if pid:
-                # Stop specific daemon by killing the process
-                import signal
-                import os
+                # A PID can belong to any process, so stop only what Gradle calls its daemon
+                daemons = await asyncio.to_thread(self.get_daemons, True)
+                if pid not in {d.pid for d in daemons}:
+                    return {"success": False, "error": f"No running Gradle daemon has PID {pid}"}
 
                 try:
                     os.kill(int(pid), signal.SIGTERM)

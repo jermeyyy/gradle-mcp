@@ -5,6 +5,7 @@ import socket
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, render_template, request
 from flask_socketio import SocketIO, emit
@@ -12,6 +13,9 @@ from flask_socketio import SocketIO, emit
 from .daemon_monitor import DaemonMonitor
 from . import log_store
 
+
+# How often the daemon list is refreshed while a page is open
+REFRESH_SECONDS = 15.0
 
 # Global SocketIO instance for emitting events from other modules
 _socketio: SocketIO | None = None
@@ -50,7 +54,7 @@ def emit_builds_changed() -> None:
 
 def emit_daemons_changed() -> None:
     """Notify clients that daemon status may have changed."""
-    if _socketio and _app:
+    if _socketio and _app and _app.config["clients"]:
         # Schedule a delayed refresh to allow daemon status to update
         import time
         
@@ -59,7 +63,7 @@ def emit_daemons_changed() -> None:
             if _socketio and _app:
                 monitor: DaemonMonitor = _app.config.get("daemon_monitor")
                 if monitor:
-                    daemons = monitor.get_daemons()
+                    daemons = monitor.get_daemons(fresh=True)
                     _socketio.emit("daemons_update", [d.to_dict() for d in daemons], namespace="/")
         
         # Run in a separate thread to not block
@@ -115,8 +119,8 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     # Initialize SocketIO with threading mode - important for background emits
     socketio = SocketIO(
         app, 
-        async_mode="threading", 
-        cors_allowed_origins="*",
+        async_mode="threading",
+        # No cors_allowed_origins, so only the dashboard's own pages can connect
         logger=False,
         engineio_logger=False,
     )
@@ -125,6 +129,16 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
 
     # Store monitor in app config for access in routes
     app.config["daemon_monitor"] = daemon_monitor
+    # IDs of connected pages. Without any, there is no need to ask Gradle for its status
+    app.config["clients"] = set()
+
+    @app.before_request
+    def reject_other_websites() -> Any:
+        """Refuse changes requested by a page of another website."""
+        origin = request.headers.get("Origin")
+        if request.method == "POST" and origin and urlsplit(origin).netloc != request.host:
+            return jsonify({"success": False, "error": "Request from another website"}), 403
+        return None
 
     @app.route("/")
     def index() -> str:
@@ -160,7 +174,7 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     def api_logs(daemon_pid: str) -> Any:
         """API endpoint to get build logs."""
         limit = request.args.get("limit", 500, type=int)
-        # Use the shared log_store module
+        # Gradle doesn't say which daemon ran a build, so all daemons share the build logs
         logs = log_store.get_logs(limit=limit)
         return jsonify(logs)
 
@@ -245,11 +259,17 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     @socketio.on("connect")
     def handle_connect() -> None:
         """Handle client connection - send initial data."""
+        app.config["clients"].add(request.sid)  # type: ignore[attr-defined]
         monitor: DaemonMonitor = app.config["daemon_monitor"]
         daemons = monitor.get_daemons()
         emit("daemons_update", [d.to_dict() for d in daemons])
         emit("logs_update", log_store.get_logs(limit=500))
         emit("builds_update", log_store.get_active_builds())
+
+    @socketio.on("disconnect")
+    def handle_disconnect(*args: object) -> None:
+        """Forget a disconnected client."""
+        app.config["clients"].discard(request.sid)  # type: ignore[attr-defined]
 
     @socketio.on("request_daemons")
     def handle_request_daemons() -> None:
@@ -328,20 +348,27 @@ class DashboardServer:
         def refresh_daemon_status() -> None:
             """Periodically refresh daemon status and push to clients."""
             import time
-            last_daemons = []
+            last_daemons: list[tuple[str, str]] = []
             while self._running:
-                time.sleep(15)  # Check every 15 seconds
+                time.sleep(REFRESH_SECONDS)
                 if not self._running:
                     break
+                if not self.app.config["clients"]:
+                    continue
                 try:
                     daemons = self.daemon_monitor.get_daemons()
-                    daemon_data = [d.to_dict() for d in daemons]
                     # Only emit if changed
-                    if daemon_data != last_daemons:
-                        last_daemons = daemon_data
-                        self.socketio.emit("daemons_update", daemon_data, namespace="/")
+                    current = [(d.pid, d.status) for d in daemons]
+                    if current != last_daemons:
+                        last_daemons = current
+                        self.socketio.emit(
+                            "daemons_update", [d.to_dict() for d in daemons], namespace="/"
+                        )
                 except Exception:
                     pass
+
+        # Set before the threads start, because the refresh thread runs only while it is true
+        self._running = True
 
         self._server_thread = threading.Thread(
             target=run_server,
@@ -357,8 +384,6 @@ class DashboardServer:
             name="gradle-mcp-daemon-refresh",
         )
         self._refresh_thread.start()
-
-        self._running = True
 
         return f"http://127.0.0.1:{self._port}"
 

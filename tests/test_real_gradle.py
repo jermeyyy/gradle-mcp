@@ -1,0 +1,82 @@
+"""Checks against a real Gradle, which fake wrappers can't cover. Skipped if `gradle` is missing."""
+
+import asyncio
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from gradle_mcp.gradle import GradleWrapper
+
+GRADLE = shutil.which("gradle")
+pytestmark = pytest.mark.skipif(GRADLE is None, reason="needs gradle on the PATH")
+
+BUILD_SCRIPT = """
+tasks.register("hello") { doLast { println "hello result 42" } }
+tasks.register("sign") { doLast { throw new GradleException("Keystore not found") } }
+tasks.register("slow-task") {
+    def ticks = file("ticks")
+    doLast { 600.times { ticks << "x"; Thread.sleep(100) } }
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def project(tmp_path_factory: pytest.TempPathFactory):
+    """A Gradle project with its own daemon, which is stopped afterwards."""
+    root = tmp_path_factory.mktemp("real")
+    wrapper = root / "gradlew"
+    wrapper.write_text(f'#!/bin/sh\nexec "{GRADLE}" "$@"\n')
+    wrapper.chmod(0o755)
+    (root / "settings.gradle").write_text("rootProject.name = 'demo'\n")
+    (root / "build.gradle").write_text(BUILD_SCRIPT)
+    # A daemon with options that only one process can have, see _build_execution_environment
+    (root / "gradle.properties").write_text(
+        "org.gradle.jvmargs=-Xmx512m "
+        "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:50557\n"
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GRADLE_USER_HOME", str(root / "home"))
+        yield root
+        subprocess.run([str(wrapper), "--stop"], cwd=root, timeout=60)
+
+
+async def test_success_returns_what_the_build_printed(project: Path):
+    result = await GradleWrapper(str(project)).run_task("hello")
+    assert result["success"], result
+    assert "hello result 42" in result["output"]
+
+
+async def test_failure_returns_the_reason(project: Path):
+    result = await GradleWrapper(str(project)).run_task("sign")
+    assert [(t.name, t.reason) for t in result["error"].failed_tasks] == [
+        (":sign", "Keystore not found")
+    ]
+
+
+async def test_task_names_with_a_dash_are_listed(project: Path):
+    groups = await GradleWrapper(str(project)).list_tasks(":", include_descriptions=False)
+    names = [name for group in groups for name in group.tasks]
+    assert "slow-task" in names
+    assert "Rules" not in names  # A heading, not a task
+
+
+async def test_cancelling_stops_the_build_and_keeps_the_daemon(project: Path):
+    gradle = GradleWrapper(str(project))
+    ticks = project / "ticks"
+    build = asyncio.create_task(gradle.run_task("slow-task"))
+    while not ticks.exists():
+        assert not build.done(), build.result()
+        await asyncio.sleep(0.1)
+    build.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await build
+
+    await asyncio.sleep(1)
+    stopped_at = ticks.stat().st_size
+    await asyncio.sleep(1)
+    assert ticks.stat().st_size == stopped_at
+    status = await gradle.daemon_status()
+    assert [d.status for d in status["daemons"]] == ["IDLE"]
+    assert all(status["memory_mb"].values())

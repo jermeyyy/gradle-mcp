@@ -215,17 +215,21 @@ List available tasks for a project, optionally filtered by group.
 
 ---
 
-#### `run_task(task, args)`
+#### `run_task(task, args, timeout_seconds)`
 Execute one or more Gradle tasks.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `task` | `str \| list[str]` | Task(s) to run. Examples: `build`, `:app:build`, `[':core:build', ':app:assemble']` |
 | `args` | `list[str] \| None` | Additional Gradle arguments (e.g., `['--info', '-x', 'test']`) |
+| `timeout_seconds` | `int \| None` | Stop Gradle if the build takes longer (default: no limit) |
 
 **Returns:** `TaskResult` with:
 - `success: bool` — Whether the task completed successfully
 - `error: ErrorInfo | None` — Structured error information (see [Structured Error Output](#structured-error-output))
+- `output: str` — What the build printed, up to about 4,000 characters, without Gradle's own status lines
+- `omitted_lines: int` — Lines cut from the middle of `output`
+- `build_id: str | None` — Pass to `get_build_log` for the full output
 
 > ⚠️ **Note:** Cleaning tasks are blocked — use the `clean` tool instead.
 
@@ -241,15 +245,30 @@ Clean build artifacts for a project.
 **Returns:** `TaskResult` with:
 - `success: bool` — Whether clean completed successfully
 - `error: ErrorInfo | None` — Structured error information (see [Structured Error Output](#structured-error-output))
+- `output: str` — What the build printed, up to about 4,000 characters, without Gradle's own status lines
+- `omitted_lines: int` — Lines cut from the middle of `output`
+- `build_id: str | None` — Pass to `get_build_log` for the full output
+
+---
+
+#### `get_build_log(build_id, contains, start_line, max_lines)`
+Read or search the full output of one of the last 10 builds, also while it is running.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `build_id` | `str \| None` | From a `run_task` or `clean` result (default: the latest build) |
+| `contains` | `str \| None` | Return only lines with this text, ignoring case |
+| `start_line` | `int \| None` | First line to return (default: return the last lines) |
+| `max_lines` | `int` | Maximum number of lines (default: 200, at most 1000) |
 
 ---
 
 ### Daemon Management
 
 #### `daemon_status()`
-Get status of all running Gradle daemons.
+Get status of the daemons of this project's Gradle version.
 
-**Returns:** Running status, list of daemon info (PID, status, memory), and any errors
+**Returns:** Running status, list of daemon info (PID, status, version, memory in use), why recent daemons stopped, and any errors
 
 ---
 
@@ -352,6 +371,7 @@ else:
 
 - **Separated Cleaning** — The `run_task` tool blocks all cleaning operations (`clean`, `cleanBuild`, etc.). Use the dedicated `clean` tool for artifact removal.
 - **Gradle Wrapper** — Always uses the project's Gradle wrapper for version consistency
+- **No Runaway Builds** — Cancelling a call, reaching its timeout or stopping the server also stops Gradle. If a task ignores the stop request, Gradle ends its daemon after about 10 seconds
 - **Progress Reporting** — Real-time progress via MCP protocol
 
 ### Structured Error Output
@@ -362,7 +382,9 @@ The `run_task` and `clean` tools return structured error information optimized f
 class ErrorInfo:
     summary: str                        # e.g., "Build failed: 2 tasks failed with 12 compilation errors in 1 file"
     failed_tasks: list[FailedTask]      # List of failed task names and reasons
-    compilation_errors: list[CompilationError]  # Deduplicated compilation errors
+    compilation_errors: list[CompilationError]  # Kotlin, Java, KSP, AAPT and C errors, deduplicated
+    failed_tests: list[FailedTest]      # Read from Gradle's test results
+    other_failures: list[str]           # Failures outside a task, such as a broken build script
 
 class CompilationError:
     file: str      # Full path (without file:// prefix)
@@ -372,7 +394,12 @@ class CompilationError:
 
 class FailedTask:
     name: str      # e.g., ":app:compileKotlin"
-    reason: str    # e.g., "Compilation finished with errors"
+    reason: str    # What Gradle said went wrong
+
+class FailedTest:
+    name: str      # e.g., "com.example.LoginTest.rejectsEmptyPassword"
+    message: str
+    location: str | None  # e.g., "LoginTest.kt:42"
 ```
 
 **Example response:**
@@ -380,9 +407,9 @@ class FailedTask:
 {
   "success": false,
   "error": {
-    "summary": "Build failed: 2 tasks failed with 2 compilation errors in 1 file",
+    "summary": "Build failed: 1 task failed with 1 compilation error in 1 file",
     "failed_tasks": [
-      {"name": ":app:compileKotlin", "reason": "Compilation finished with errors"}
+      {"name": ":app:compileKotlin", "reason": "Compilation error. See log for more details"}
     ],
     "compilation_errors": [
       {
@@ -400,7 +427,7 @@ class FailedTask:
 - **Deduplication** — Identical errors from multiple targets (e.g., iOS Arm64 + Simulator) are merged
 - **Clean paths** — `file://` prefix is stripped from file paths
 - **Concise summaries** — Human-readable summary with task/error/file counts
-- **Token efficient** — Structured data instead of raw build output
+- **Token efficient** — Structured data and a short output, with the full log on request
 
 ---
 
@@ -444,6 +471,8 @@ gradle-mcp/
 │   ├── __init__.py           # Package initialization
 │   ├── server.py             # MCP server implementation
 │   ├── gradle.py             # Gradle wrapper interface
+│   ├── build_output.py       # Reads Gradle's console output and test results
+│   ├── daemons.py            # Reads daemon status
 │   └── dashboard/            # Web dashboard
 │       ├── app.py            # Flask application
 │       ├── daemon_monitor.py # Daemon monitoring

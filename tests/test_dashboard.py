@@ -1,11 +1,21 @@
 """Tests for the Gradle MCP dashboard."""
 
+import os
 import pytest
 import socket
+import subprocess
+import time
 from pathlib import Path
 from datetime import datetime
+from unittest.mock import AsyncMock
 
-from gradle_mcp.dashboard import DaemonMonitor, DaemonInfo, DaemonSession
+from gradle_mcp.dashboard import (
+    DaemonInfo,
+    DaemonMonitor,
+    DaemonSession,
+    DashboardServer,
+    log_store,
+)
 from gradle_mcp.dashboard.app import find_available_port, create_app
 
 
@@ -225,30 +235,28 @@ class TestFlaskApp:
             assert data[0]["daemon_pid"] == "12345"
 
     def test_api_logs_endpoint(self):
-        """Test the /api/logs/<daemon_pid> endpoint."""
-        monitor = DaemonMonitor(Path("."))
-        monitor.add_log("12345", "Test log message", "INFO")
-        
-        app, _ = create_app(monitor)
-        with app.test_client() as client:
-            response = client.get("/api/logs/12345")
-            assert response.status_code == 200
-            data = response.get_json()
-            assert len(data) == 1
-            assert data[0]["message"] == "Test log message"
-
-    def test_api_logs_with_limit_parameter(self):
-        """Test that /api/logs respects the limit parameter."""
-        monitor = DaemonMonitor(Path("."))
+        """The endpoint returns build output, newest last."""
+        log_store.clear_logs()
         for i in range(10):
-            monitor.add_log("12345", f"Log {i}", "INFO")
-        
+            log_store.add_log(f"Log {i}", "INFO")
+
+        app, _ = create_app(DaemonMonitor(Path(".")))
+        with app.test_client() as client:
+            assert len(client.get("/api/logs/12345").get_json()) == 10
+            limited = client.get("/api/logs/12345?limit=3").get_json()
+        assert [entry["message"] for entry in limited] == ["Log 7", "Log 8", "Log 9"]
+
+    def test_other_websites_cannot_stop_daemons(self):
+        """A POST from another website's page is refused before it reaches Gradle."""
+        monitor = DaemonMonitor(Path("."))
+        monitor.stop_daemon = AsyncMock(return_value={"success": True, "error": None})
         app, _ = create_app(monitor)
         with app.test_client() as client:
-            response = client.get("/api/logs/12345?limit=3")
-            assert response.status_code == 200
-            data = response.get_json()
-            assert len(data) == 3
+            url = "/api/daemons/stop"
+            assert client.post(url, headers={"Origin": "https://evil.example"}).status_code == 403
+            monitor.stop_daemon.assert_not_called()
+            assert client.post(url, headers={"Origin": "http://localhost"}).status_code == 200
+            assert client.post(url).status_code == 200
 
     def test_index_endpoint(self):
         """Test the index page endpoint."""
@@ -346,3 +354,45 @@ class TestFlaskApp:
                     
                     # Verify config
                     assert "runtime_jvm_args" in data["config"]
+
+
+class TestDaemonTracking:
+    """Test suite for asking Gradle about its daemons."""
+
+    @pytest.fixture
+    def monitor(self, tmp_path, monkeypatch):
+        """A monitor whose wrapper counts its calls and reports the test process as a daemon."""
+        monkeypatch.delenv("GRADLE_WRAPPER", raising=False)
+        wrapper = tmp_path / "gradlew"
+        wrapper.write_text(
+            f"#!/bin/sh\necho x >> calls\necho ' {os.getpid()} IDLE 8.14'\necho ' 7 STOPPED (x)'\n"
+        )
+        wrapper.chmod(0o755)
+        return DaemonMonitor(tmp_path)
+
+    def test_status_is_shared_for_a_moment(self, monitor):
+        calls = monitor.project_root / "calls"
+        assert [d.pid for d in monitor.get_daemons()] == [str(os.getpid())]
+        monitor.get_daemons()
+        assert calls.read_text().count("x") == 1
+        monitor.get_daemons(fresh=True)
+        assert calls.read_text().count("x") == 2
+
+    async def test_only_gradle_daemons_can_be_stopped(self, monitor):
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            result = await monitor.stop_daemon(str(other.pid))
+            assert not result["success"]
+            assert other.poll() is None
+        finally:
+            other.kill()
+            other.wait()
+
+    def test_refresh_thread_keeps_running(self, monitor):
+        server = DashboardServer(monitor)
+        server.start()
+        try:
+            time.sleep(0.2)
+            assert server._refresh_thread.is_alive()
+        finally:
+            server.stop()

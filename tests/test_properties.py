@@ -197,7 +197,7 @@ async def test_project_path_rejects_options(wrapper, tmp_path, project):
     with pytest.raises(ValueError):
         await wrapper.clean(project)
     with pytest.raises(ValueError):
-        wrapper.list_tasks(project)
+        await wrapper.list_tasks(project)
     assert not (tmp_path / "started").exists()
 
 

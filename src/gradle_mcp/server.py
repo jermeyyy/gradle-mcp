@@ -1,8 +1,8 @@
 """MCP Server for running Gradle tasks."""
 
-import asyncio
 import json
 import os
+import signal
 import sys
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -17,8 +17,9 @@ from fastmcp_tasks import TasksExtension
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
-from gradle_mcp.dashboard import DaemonMonitor, DashboardServer
-from gradle_mcp.gradle import GradleWrapper
+from gradle_mcp.build_output import shorten
+from gradle_mcp.dashboard import DaemonMonitor, DashboardServer, log_store
+from gradle_mcp.gradle import GradleWrapper, stop_running_builds
 from gradle_mcp.safety import redact_command
 
 # Re-export error models for external use
@@ -51,6 +52,7 @@ Use these tools instead of running `./gradlew` or `gradle` commands directly in 
 - `list_project_tasks`: List available tasks for a project (with optional filtering by group)
 - `run_task`: Execute one or more Gradle tasks
 - `clean`: Clean build artifacts for a project
+- `get_build_log`: Read or search the full output of a recent or running build
 
 ### Daemon Management
 - `daemon_status`: Check the status of running Gradle daemons (memory usage, state, etc.)
@@ -165,6 +167,30 @@ class TaskResult(BaseModel):
 
     success: bool
     error: ErrorInfo | None = None
+    output: str = ""  # What the build printed, without Gradle's own status lines
+    omitted_lines: int = 0  # Lines cut from the middle of output to keep it short
+    build_id: str | None = None  # Pass to get_build_log to read the full output
+
+
+def _build_result(result: dict) -> TaskResult:
+    """Convert the result of a build to the tool's response."""
+    return TaskResult(
+        success=result["success"],
+        error=result["error"],
+        output=result["output"],
+        omitted_lines=result["omitted_lines"],
+        build_id=result["build_id"],
+    )
+
+
+class BuildLogResult(BaseModel):
+    """Part of the output of a build."""
+
+    build_id: str
+    task: str
+    running: bool
+    total_lines: int
+    lines: list[str]  # Each starts with its line number, such as "120: > Task :app:test"
 
 
 def _failure(summary: str) -> TaskResult:
@@ -180,6 +206,7 @@ class DaemonStatusResult(BaseModel):
 
     running: bool
     daemons: list[dict]  # List of daemon info
+    recently_stopped: list[dict] = []  # PID and reason, such as running out of memory
     error: str | None = None
 
 
@@ -293,7 +320,7 @@ async def list_projects(ctx: Context) -> list[ProjectInfo]:
     try:
         await ctx.info("Listing all Gradle projects")
         gradle = _get_gradle_wrapper(ctx)
-        projects = await asyncio.to_thread(gradle.list_projects)
+        projects = await gradle.list_projects()
         await ctx.info(f"Found {len(projects)} projects: {', '.join(p.name for p in projects)}")
         return [
             ProjectInfo(
@@ -338,9 +365,7 @@ async def list_project_tasks(
         gradle = _get_gradle_wrapper(ctx)
         # Normalize root project: None, empty, or ":" all mean root
         project_arg = project if project and project != "" else ":"
-        grouped_tasks = await asyncio.to_thread(
-            gradle.list_tasks, project_arg, include_descriptions, group
-        )
+        grouped_tasks = await gradle.list_tasks(project_arg, include_descriptions, group)
         if ctx:
             total_tasks = sum(len(g.tasks) for g in grouped_tasks)
             group_info = f" (filtered by group '{group}')" if group else ""
@@ -379,6 +404,7 @@ async def list_project_tasks(
 async def run_task(
     task: str | list[str],
     args: list[str] | None = None,
+    timeout_seconds: int | None = None,
     ctx: Context | None = None,
 ) -> TaskResult:
     """Run one or more Gradle tasks.
@@ -389,9 +415,12 @@ async def run_task(
         args: Optional Gradle arguments (e.g., ['--info', '-x', 'test', '-Pflavor=paid']).
               '-P' accepts the project's own properties with plain values.
               '-D' accepts common Gradle switches and names the server's owner has allowed.
+        timeout_seconds: Optional limit. Gradle is stopped if the build takes longer.
 
     Returns:
-        TaskResult with success status and error message if failed.
+        TaskResult with what the build printed in `output`. If it failed, `error` has the reason
+        for each failed task, compiler errors and failed tests. Use get_build_log with `build_id`
+        for the full output.
     """
     try:
         # Normalize to list - handle space-separated string or list
@@ -408,7 +437,9 @@ async def run_task(
         daemon_monitor = _get_daemon_monitor()
 
         # run_task handles multiple tasks and progress reporting
-        result = await gradle.run_task(tasks, args, ctx, daemon_monitor=daemon_monitor)
+        result = await gradle.run_task(
+            tasks, args, ctx, timeout=timeout_seconds, daemon_monitor=daemon_monitor
+        )
 
         if ctx:
             if result["success"]:
@@ -416,10 +447,7 @@ async def run_task(
             else:
                 await ctx.error(f"Task(s) {task_str} failed", extra={"error": result.get("error")})
 
-        return TaskResult(
-            success=result["success"],
-            error=result.get("error"),
-        )
+        return _build_result(result)
     except ValueError as e:
         # A cleaning task or a blocked argument: tell the agent what to change
         raise ToolError(str(e)) from e
@@ -465,10 +493,7 @@ async def clean(
                     extra={"error": result.get("error")},
                 )
 
-        return TaskResult(
-            success=result["success"],
-            error=result.get("error"),
-        )
+        return _build_result(result)
     except Exception as e:
         return _failure(str(e))
 
@@ -477,11 +502,12 @@ async def clean(
 async def daemon_status(ctx: Context | None = None) -> DaemonStatusResult:
     """Get status of Gradle daemon(s).
 
-    Returns current daemon status including running daemons and their info.
-    Useful for monitoring daemon health and resource usage.
+    Covers daemons of this project's Gradle version. Useful for monitoring daemon health and
+    resource usage.
 
     Returns:
-        DaemonStatusResult with running status, list of daemon info, and optional error.
+        DaemonStatusResult with each running daemon's PID, status (IDLE or BUSY), version and
+        memory in use, and why recent daemons stopped.
     """
     try:
         if ctx:
@@ -496,35 +522,20 @@ async def daemon_status(ctx: Context | None = None) -> DaemonStatusResult:
             else:
                 await ctx.error("Failed to get daemon status", extra={"error": result.get("error")})
 
-        # Parse daemon output to extract daemon info
-        daemons: list[dict] = []
-        running = False
-        output = result.get("output", "")
-
-        if result["success"] and output:
-            # Parse lines looking for daemon entries
-            # Format: "   12345 IDLE     8.5"
-            for line in output.split("\n"):
-                line = line.strip()
-                # Skip header and empty lines
-                if not line or line.startswith("PID") or line.startswith("-"):
-                    continue
-                # Try to parse daemon status line
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].isdigit():
-                    daemon_info = {
-                        "pid": parts[0],
-                        "status": parts[1] if len(parts) > 1 else "UNKNOWN",
-                    }
-                    if len(parts) > 2:
-                        daemon_info["info"] = " ".join(parts[2:])
-                    daemons.append(daemon_info)
-                    running = True
-
+        daemons = [
+            {
+                "pid": d.pid,
+                "status": d.status,
+                "gradle_version": d.gradle_version,
+                "memory_mb": result["memory_mb"].get(d.pid),
+            }
+            for d in result["daemons"]
+        ]
         return DaemonStatusResult(
-            running=running,
+            running=bool(daemons),
             daemons=daemons,
-            error=result.get("error"),
+            recently_stopped=[{"pid": d.pid, "reason": d.info} for d in result["stopped"][-5:]],
+            error=result["error"],
         )
     except Exception as e:
         return DaemonStatusResult(
@@ -542,7 +553,8 @@ async def daemon_status(ctx: Context | None = None) -> DaemonStatusResult:
 async def stop_daemon(ctx: Context | None = None) -> TaskResult:
     """Stop all Gradle daemons.
 
-    Stops all running Gradle daemons. Useful for freeing up memory
+    Stops all running daemons of this project's Gradle version, including busy ones, which ends
+    the builds they run. Useful for freeing up memory
     or when experiencing daemon-related issues.
 
     Returns:
@@ -562,7 +574,7 @@ async def stop_daemon(ctx: Context | None = None) -> TaskResult:
                 await ctx.error("Failed to stop daemons", extra={"error": result.get("error")})
 
         if result["success"]:
-            return TaskResult(success=True)
+            return TaskResult(success=True, output=result["output"])
         return _failure(result.get("error") or "Failed to stop daemons")
     except Exception as e:
         return _failure(str(e))
@@ -615,8 +627,64 @@ async def get_gradle_config(ctx: Context | None = None) -> GradleConfigResult:
         )
 
 
+@mcp.tool(annotations=READ_ONLY)
+async def get_build_log(
+    build_id: str | None = None,
+    contains: str | None = None,
+    start_line: int | None = None,
+    max_lines: int = 200,
+) -> BuildLogResult:
+    """Read the full output of a recent build, also while it is still running.
+
+    Use it when `omitted_lines` in a result isn't 0, or to search the output of a build.
+    The last 10 builds are kept until the server restarts.
+
+    Args:
+        build_id: `build_id` from a run_task or clean result. Default: the latest build.
+        contains: Return only lines that contain this text, ignoring case.
+        start_line: First line number to return. Default: return the last lines.
+        max_lines: Maximum number of lines to return, up to 1000.
+
+    Returns:
+        BuildLogResult with numbered lines and the total number of lines.
+    """
+    found = log_store.find_build_log(build_id, contains, start_line, min(max_lines, 1000))
+    if found is None:
+        raise ToolError(
+            f"No log for build '{build_id}'. Only the last {log_store.MAX_KEPT_BUILDS} builds are kept."
+            if build_id
+            else "No build has run yet."
+        )
+    log, lines = found
+    return BuildLogResult(
+        build_id=log.build_id,
+        task=log.task,
+        running=log.running,
+        total_lines=log.total_lines,
+        lines=[f"{number}: {shorten(line, 2000)}" for number, line in lines],
+    )
+
+
+def _stop_builds_on_signal() -> None:
+    """Stop running builds when the server is told to exit.
+
+    Without this, Gradle keeps building after the MCP client has stopped the server.
+    """
+
+    def handle(signum: int, frame: object) -> None:
+        stop_running_builds()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for name in ("SIGTERM", "SIGHUP"):  # Windows has no SIGHUP
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handle)
+
+
 def main() -> None:
     """Run the MCP server."""
+    _stop_builds_on_signal()
+
     # Start the dashboard in the background. Stdout carries MCP messages, so report on stderr
     try:
         dashboard_url = _start_dashboard()

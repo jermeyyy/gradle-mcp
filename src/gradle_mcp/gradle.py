@@ -1,19 +1,32 @@
 """Gradle wrapper interface for executing Gradle commands."""
 
 import asyncio
+import codecs
 import logging
 import os
 import re
 import subprocess
 import sys
 import time
+from collections import deque
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
-from pydantic import BaseModel
 
+from gradle_mcp.build_output import (
+    CompilationError,
+    ErrorInfo,
+    FailedTask,
+    condense_output,
+    extract_error,
+    parse_compilation_errors,
+    parse_failed_tasks,
+    summarize,
+)
+from gradle_mcp.daemons import parse_daemon_status, read_memory_mb
 from gradle_mcp.safety import (
     redact_command,
     split_property_flag,
@@ -85,32 +98,19 @@ class GroupedTasks:
     tasks: list[TaskWithDescription] | list[str]
 
 
-class CompilationError(BaseModel):
-    """A single compilation error."""
+# Longest piece of one output line we keep
+MAX_LINE_CHARS = 10_000
 
-    file: str  # Full path without file:// prefix
-    line: int
-    column: int | None
-    message: str
+# How many lines of each stream are kept to work out why a build failed
+MAX_KEPT_LINES = 50_000
 
+# How long to wait for the rest of the output once Gradle has exited. A process that the build
+# left behind can hold the pipe open forever.
+OUTPUT_DRAIN_SECONDS = 2.0
 
-class FailedTask(BaseModel):
-    """Information about a failed task."""
-
-    name: str  # e.g., ":composeApp:compileTestKotlinIosArm64"
-    reason: str  # e.g., "Compilation finished with errors"
-
-
-class ErrorInfo(BaseModel):
-    """Structured error information."""
-
-    summary: str  # e.g., "Build failed: 2 tasks failed with 12 compilation errors"
-    failed_tasks: list[FailedTask]  # List of failed tasks
-    compilation_errors: list[CompilationError]  # Deduplicated, first occurrence only
-
-
-# Longest single line of Gradle output we accept (asyncio's default of 64 KiB is too short)
-MAX_OUTPUT_LINE_BYTES = 16 * 1024 * 1024
+# Listing projects and tasks configures the whole build, and may download Gradle first
+QUERY_TIMEOUT_SECONDS = 600
+DAEMON_COMMAND_TIMEOUT_SECONDS = 60
 
 # How often a running build checks for progress, and how long it may stay silent
 PROGRESS_INTERVAL_SECONDS = 1.0
@@ -120,6 +120,41 @@ PROGRESS_HEARTBEAT_SECONDS = 15.0
 def _simple_error(summary: str) -> ErrorInfo:
     """Build an ErrorInfo that has only a summary."""
     return ErrorInfo(summary=summary, failed_tasks=[], compilation_errors=[])
+
+
+# Gradle processes started by this server that haven't exited yet
+_running_processes: set[asyncio.subprocess.Process] = set()
+
+
+def stop_running_builds() -> None:
+    """Stop every Gradle process this server started. Safe to call from a signal handler."""
+    for process in list(_running_processes):
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+
+
+async def _read_lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
+    """Yield decoded lines of any length, cutting very long ones to MAX_LINE_CHARS.
+
+    StreamReader.readline fails on a line over its limit, which would end the whole build.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending = ""
+    while chunk := await stream.read(64 * 1024):
+        *lines, rest = decoder.decode(chunk).split("\n")
+        if lines:
+            lines[0] = pending + lines[0]
+            pending = rest
+        else:
+            pending += rest
+        for line in lines:
+            yield line[:MAX_LINE_CHARS].rstrip()
+        pending = pending[:MAX_LINE_CHARS]
+    pending += decoder.decode(b"", final=True)
+    if pending:
+        yield pending[:MAX_LINE_CHARS].rstrip()
 
 
 class BuildProgress:
@@ -440,24 +475,16 @@ class GradleWrapper:
 
         Creates a proper execution environment by:
         - Starting with a copy of the current environment
-        - Reading org.gradle.jvmargs from gradle.properties and setting GRADLE_OPTS
-        - Merging any existing GRADLE_OPTS (append, don't replace)
         - Setting GRADLE_USER_HOME if not already set
+
+        org.gradle.jvmargs is left to Gradle, which applies it to the daemon. Passing it to the
+        client as well would give the client the daemon's heap, and options that claim a resource,
+        such as a debugger port, would stop the daemon from starting.
 
         Returns:
             Complete environment dictionary for subprocess calls.
         """
         env = os.environ.copy()
-
-        # Read JVM args from gradle.properties
-        jvm_args = self.gradle_properties.get("org.gradle.jvmargs")
-        if jvm_args:
-            existing_opts = env.get("GRADLE_OPTS", "")
-            if existing_opts:
-                # Append to existing GRADLE_OPTS
-                env["GRADLE_OPTS"] = f"{existing_opts} {jvm_args}"
-            else:
-                env["GRADLE_OPTS"] = jvm_args
 
         # Set GRADLE_USER_HOME if not already set
         if "GRADLE_USER_HOME" not in env:
@@ -576,311 +603,132 @@ class GradleWrapper:
                 f"Allowed arguments are: {', '.join(sorted(self.SAFE_GRADLE_ARGS))}"
             )
 
-    def _extract_error_message(
-        self, stdout: str, stderr: str, default_message: str = "Task failed"
-    ) -> str:
-        """Extract comprehensive error message from Gradle output.
-
-        This method searches for failed tasks and captures all error details
-        by searching backwards from FAILURE: or BUILD FAILED markers.
-
-        Args:
-            stdout: Standard output from Gradle.
-            stderr: Standard error from Gradle.
-            default_message: Default message if no error markers found.
-
-        Returns:
-            Extracted error message with full context.
-        """
-        # Combine stdout and stderr since Gradle splits output between them
-        # Task failures and error details go to stdout
-        # FAILURE: summary goes to stderr
-        combined_output = (
-            stdout + "\n" + stderr if stdout and stderr else (stdout or stderr or default_message)
-        )
-        error_lines = combined_output.strip().split("\n")
-
-        # Strategy: Find where actual errors start by searching backwards
-        # Gradle output structure for failures:
-        # 1. Failed tasks with their errors appear first (in stdout)
-        # 2. Then "FAILURE:" section with summaries (in stderr)
-        # 3. Finally "BUILD FAILED" summary (in stderr)
-
-        # We want to capture from the first failed task onwards
-
-        first_failure_idx = -1
-        failure_marker_idx = -1
-        build_failed_idx = -1
-
-        # Find key markers
-        for i, line in enumerate(error_lines):
-            if "FAILED" in line and "> Task" in line:
-                # Track first failed task
-                if first_failure_idx == -1:
-                    first_failure_idx = i
-            if "FAILURE:" in line or "* What went wrong:" in line:
-                if failure_marker_idx == -1:
-                    failure_marker_idx = i
-            if "BUILD FAILED" in line:
-                build_failed_idx = i
-
-        # If we found FAILURE: or BUILD FAILED, search backwards for the first task failure
-        if failure_marker_idx >= 0 or build_failed_idx >= 0:
-            marker_idx = failure_marker_idx if failure_marker_idx >= 0 else build_failed_idx
-
-            # Search backwards from the marker to find ALL failed tasks
-            # Keep updating first_failure_idx to get the earliest one
-            for i in range(marker_idx - 1, -1, -1):
-                line = error_lines[i]
-                if "FAILED" in line and "> Task" in line:
-                    # Update to capture the earliest failed task
-                    first_failure_idx = i
-                # Stop if we hit successful/skipped tasks (but not failed ones)
-                elif "> Task" in line and "FAILED" not in line:
-                    # Hit a non-failed task (UP-TO-DATE, NO-SOURCE, FROM-CACHE, etc.)
-                    # Stop searching backwards
-                    break
-                elif any(marker in line for marker in ["Configuration cache", "BUILD SUCCESSFUL"]):
-                    # Hit build start indicators (but NOT "Reusing configuration" which appears at the top)
-                    break
-
-        # Use the first failure we found
-        if first_failure_idx >= 0:
-            return "\n".join(error_lines[first_failure_idx:])
-        # Fallback: include substantial context before BUILD FAILED or from the end
-        elif build_failed_idx >= 0:
-            start_idx = max(0, build_failed_idx - 100)
-            return "\n".join(error_lines[start_idx:])
-        else:
-            # Last resort: include last 50 lines
-            return "\n".join(error_lines[-50:]) if len(error_lines) > 50 else combined_output
-
     def _parse_compilation_errors(self, output: str) -> list[CompilationError]:
-        """Parse compilation errors from Gradle output.
-
-        Extracts errors from lines starting with `e:` or `E:`.
-        Removes `file://` prefix from paths and deduplicates by
-        (file, line, column, message) tuple.
-
-        Args:
-            output: Combined stdout/stderr from Gradle.
-
-        Returns:
-            List of unique CompilationError objects.
-        """
-        errors: list[CompilationError] = []
-        seen: set[tuple[str, int, int | None, str]] = set()
-
-        # Pattern: e: file://path:line:column message
-        # or: e: path:line:column message
-        # Column is optional in some error formats
-        error_pattern = re.compile(
-            r"^[eE]:\s*(?:file://)?(.+?):(\d+):(\d+)?\s*(.+)$"
-        )
-
-        for line in output.split("\n"):
-            line = line.strip()
-            if not line.startswith(("e:", "E:")):
-                continue
-
-            match = error_pattern.match(line)
-            if match:
-                file_path = match.group(1)
-                line_num = int(match.group(2))
-                column = int(match.group(3)) if match.group(3) else None
-                message = match.group(4).strip()
-
-                # Deduplicate by (file, line, column, message)
-                key = (file_path, line_num, column, message)
-                if key not in seen:
-                    seen.add(key)
-                    errors.append(
-                        CompilationError(
-                            file=file_path,
-                            line=line_num,
-                            column=column,
-                            message=message,
-                        )
-                    )
-
-        return errors
+        """Parse compiler errors from Gradle output."""
+        return parse_compilation_errors(output)
 
     def _parse_failed_tasks(self, output: str) -> list[FailedTask]:
-        """Parse failed tasks from Gradle output.
-
-        Extracts task names from lines like `> Task :app:build FAILED`.
-
-        Args:
-            output: Combined stdout/stderr from Gradle.
-
-        Returns:
-            List of FailedTask objects.
-        """
-        failed_tasks: list[FailedTask] = []
-        seen_tasks: set[str] = set()
-
-        # Pattern: > Task :project:taskName FAILED
-        task_pattern = re.compile(r"^>\s*Task\s+(:\S+)\s+FAILED")
-
-        for line in output.split("\n"):
-            line = line.strip()
-            match = task_pattern.match(line)
-            if match:
-                task_name = match.group(1)
-                if task_name not in seen_tasks:
-                    seen_tasks.add(task_name)
-                    # Default reason; could be enhanced to parse "What went wrong" section
-                    failed_tasks.append(
-                        FailedTask(
-                            name=task_name,
-                            reason="Compilation finished with errors",
-                        )
-                    )
-
-        return failed_tasks
+        """Parse failed tasks, with their reasons, from Gradle output."""
+        return parse_failed_tasks(output)
 
     def _generate_error_summary(
         self,
         failed_tasks: list[FailedTask],
         compilation_errors: list[CompilationError],
     ) -> str:
-        """Generate a concise error summary.
-
-        Args:
-            failed_tasks: List of failed tasks.
-            compilation_errors: List of compilation errors.
-
-        Returns:
-            Summary string like "Build failed: 2 tasks failed with 12 compilation errors in 1 file".
-        """
-        task_count = len(failed_tasks)
-        error_count = len(compilation_errors)
-
-        # Count unique files
-        unique_files = {e.file for e in compilation_errors}
-        file_count = len(unique_files)
-
-        parts = ["Build failed:"]
-
-        if task_count > 0:
-            parts.append(f"{task_count} task{'s' if task_count != 1 else ''} failed")
-
-        if error_count > 0:
-            error_part = f"{error_count} compilation error{'s' if error_count != 1 else ''}"
-            if file_count > 0:
-                error_part += f" in {file_count} file{'s' if file_count != 1 else ''}"
-            if task_count > 0:
-                parts.append(f"with {error_part}")
-            else:
-                parts.append(error_part)
-
-        if task_count == 0 and error_count == 0:
-            return "Build failed"
-
-        return " ".join(parts)
+        """Generate a concise error summary."""
+        return summarize(failed_tasks, compilation_errors)
 
     def _extract_structured_error(
-        self, stdout: str, stderr: str, default_message: str = "Task failed"
+        self,
+        stdout: str,
+        stderr: str,
+        default_message: str = "Task failed",
+        started_at: float = 0,
     ) -> ErrorInfo:
-        """Extract structured error information from Gradle output.
+        """Extract structured error information from Gradle output."""
+        return extract_error(stdout, stderr, default_message, started_at)
 
-        This method parses the Gradle output to extract:
-        - Failed task names
-        - Compilation errors (deduplicated)
-        - A concise summary
+    async def _run_command(self, args: list[str], timeout: float) -> tuple[int, str, str]:
+        """Run a short Gradle command to its end.
+
+        Gradle is stopped if the command takes too long or the caller is cancelled.
 
         Args:
-            stdout: Standard output from Gradle.
-            stderr: Standard error from Gradle.
-            default_message: Default message if no error markers found.
+            args: Arguments for the Gradle wrapper.
+            timeout: Timeout in seconds.
 
         Returns:
-            ErrorInfo object with structured error data.
+            Exit code, stdout and stderr.
+
+        Raises:
+            RuntimeError: If the command times out.
         """
-        combined_output = (
-            stdout + "\n" + stderr if stdout and stderr else (stdout or stderr or default_message)
+        cmd = [str(self.wrapper_script), *args]
+        logger.info(f"Executing: {redact_command(cmd)}")
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(self.project_root),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=self._build_execution_environment(),
+        )
+        _running_processes.add(process)
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+        except TimeoutError:
+            raise RuntimeError(
+                f"gradlew {' '.join(args)} timed out after {timeout:g} seconds"
+            ) from None
+        finally:
+            await _terminate_process(process)
+            _running_processes.discard(process)
+        return (
+            process.returncode or 0,
+            stdout.decode(errors="replace"),
+            stderr.decode(errors="replace"),
         )
 
-        # Parse failed tasks and compilation errors
-        failed_tasks = self._parse_failed_tasks(combined_output)
-        compilation_errors = self._parse_compilation_errors(combined_output)
+    async def _query(self, args: list[str], failure: str) -> str:
+        """Run a Gradle command that lists something, and return its stdout.
 
-        # Generate summary
-        summary = self._generate_error_summary(failed_tasks, compilation_errors)
+        Raises:
+            RuntimeError: If the command fails, with the reason Gradle gave.
+        """
+        code, stdout, stderr = await self._run_command(args, QUERY_TIMEOUT_SECONDS)
+        if code != 0:
+            error = extract_error(stdout, stderr, "Gradle failed")
+            reasons = error.other_failures or [t.reason for t in error.failed_tasks]
+            raise RuntimeError(f"{failure}: {reasons[0] if reasons else error.summary}")
+        return stdout
 
-        # If no specific errors found, include a generic message
-        if not failed_tasks and not compilation_errors:
-            # Fall back to extracting key error info from raw output
-            raw_error = self._extract_error_message(stdout, stderr, default_message)
-            # Create a simplified summary from the raw error
-            if "BUILD FAILED" in raw_error:
-                summary = "Build failed"
-            else:
-                summary = default_message
-
-        return ErrorInfo(
-            summary=summary,
-            failed_tasks=failed_tasks,
-            compilation_errors=compilation_errors,
-        )
-
-    def list_projects(self) -> list[GradleProject]:
+    async def list_projects(self) -> list[GradleProject]:
         """List all Gradle projects in the workspace.
 
         Returns:
             List of GradleProject objects.
 
         Raises:
-            subprocess.CalledProcessError: If Gradle command fails.
+            RuntimeError: If Gradle command fails.
         """
-        try:
-            result = subprocess.run(
-                [str(self.wrapper_script), "projects", "-q"],
-                cwd=str(self.project_root),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=self._build_execution_environment(),
-            )
+        output = await self._query(["projects", "-q"], "Failed to list projects")
 
-            projects = []
-            root_added = False
+        projects = []
+        root_added = False
 
-            for line in result.stdout.split("\n"):
-                line = line.strip()
+        for line in output.split("\n"):
+            line = line.strip()
 
-                # Add root project (only once)
-                if "Root project" in line and not root_added:
-                    projects.append(
-                        GradleProject(
-                            name=":", path=str(self.project_root), description="Root project"
-                        )
+            # Add root project (only once)
+            if "Root project" in line and not root_added:
+                projects.append(
+                    GradleProject(
+                        name=":", path=str(self.project_root), description="Root project"
                     )
-                    root_added = True
-                    continue
+                )
+                root_added = True
+                continue
 
-                # Look for subproject lines like "+--- Project ':app'" or "Project ':app'"
-                # But skip if it's the root project line we already handled
-                if "Project '" in line and "Root project" not in line:
-                    # Extract project name from various formats
-                    match = re.search(r"Project '([^']+)'", line)
-                    if match:
-                        project_name = match.group(1)
-                        # Skip root project if it appears again
-                        if project_name != ":":
-                            projects.append(
-                                GradleProject(
-                                    name=project_name,
-                                    path=str(self.project_root),
-                                )
+            # Look for subproject lines like "+--- Project ':app'" or "Project ':app'"
+            # But skip if it's the root project line we already handled
+            if "Project '" in line and "Root project" not in line:
+                # Extract project name from various formats
+                match = re.search(r"Project '([^']+)'", line)
+                if match:
+                    project_name = match.group(1)
+                    # Skip root project if it appears again
+                    if project_name != ":":
+                        projects.append(
+                            GradleProject(
+                                name=project_name,
+                                path=str(self.project_root),
                             )
+                        )
 
-            return projects
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Failed to list projects: {e.stderr}") from e
+        return projects
 
-    def list_tasks(
+    async def list_tasks(
         self,
         project: str = ":",
         include_descriptions: bool = True,
@@ -905,88 +753,73 @@ class GradleWrapper:
             or plain task name strings (if include_descriptions=False).
 
         Raises:
-            subprocess.CalledProcessError: If Gradle command fails.
+            RuntimeError: If Gradle command fails.
         """
-        try:
-            # Use tasks --all to get all tasks including inherited ones
-            # For root project (: or empty), use just "tasks", for subprojects use "project:tasks"
-            is_root = project == ":" or project == "" or project is None
-            if not is_root:
-                validate_task_name(project)
-            task_cmd = "tasks" if is_root else f"{project}:tasks"
-            result = subprocess.run(
-                [str(self.wrapper_script), task_cmd, "--all"],
-                cwd=str(self.project_root),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=self._build_execution_environment(),
-            )
+        # Use tasks --all to get all tasks including inherited ones
+        # For root project (: or empty), use just "tasks", for subprojects use "project:tasks"
+        is_root = project == ":" or project == "" or project is None
+        if not is_root:
+            validate_task_name(project)
+        task_cmd = "tasks" if is_root else f"{project}:tasks"
+        output = await self._query(
+            [task_cmd, "--all"], f"Failed to list tasks for project {project}"
+        )
 
-            # Use dict to group tasks by group name, preserving order
-            groups: dict[str, list[TaskWithDescription] | list[str]] = {}
-            in_task_section = False
-            current_group: str | None = None
+        # Use dict to group tasks by group name, preserving order
+        groups: dict[str, list[TaskWithDescription] | list[str]] = {}
+        in_task_section = False
+        current_group: str | None = None
 
-            for line in result.stdout.split("\n"):
-                line_stripped = line.strip()
+        for line in output.split("\n"):
+            line_stripped = line.strip()
 
-                # Skip empty lines
-                if not line_stripped:
-                    continue
+            # Skip empty lines
+            if not line_stripped:
+                continue
 
-                # Look for task group headers (end with "tasks")
-                if line_stripped.endswith(" tasks") and line_stripped[0].isupper():
-                    in_task_section = True
-                    current_group = line_stripped.replace(" tasks", "").strip()
-                    if current_group not in groups:
-                        groups[current_group] = []
-                    continue
+            # Look for task group headers (end with "tasks")
+            if line_stripped.endswith(" tasks") and line_stripped[0].isupper():
+                in_task_section = True
+                current_group = line_stripped.replace(" tasks", "").strip()
+                if current_group not in groups:
+                    groups[current_group] = []
+                continue
 
-                # Skip separators and rules
-                if line_stripped.startswith("-") or "Pattern:" in line_stripped:
-                    continue
+            # Rules come after all tasks
+            if line_stripped == "Rules":
+                break
 
-                # Stop at help text
-                if "To see all tasks" in line_stripped or line_stripped.startswith("BUILD"):
-                    break
+            # Skip separators and rules
+            if line_stripped.startswith("-") or "Pattern:" in line_stripped:
+                continue
 
-                # Parse task lines when in a task section
-                if in_task_section and current_group is not None:
-                    # Task lines format: "taskName - description"
-                    task_match = re.match(r"^(\w+)\s+-\s+(.+)$", line_stripped)
-                    if task_match:
-                        task_name = task_match.group(1)
-                        description = task_match.group(2)
+            # Stop at help text
+            if "To see all tasks" in line_stripped or line_stripped.startswith("BUILD"):
+                break
 
-                        if include_descriptions:
-                            groups[current_group].append(
-                                TaskWithDescription(name=task_name, description=description)
-                            )
-                        else:
-                            groups[current_group].append(task_name)
-                    # Also handle tasks without description
-                    elif re.match(r"^(\w+)$", line_stripped):
-                        task_name = line_stripped
-                        if include_descriptions:
-                            groups[current_group].append(
-                                TaskWithDescription(name=task_name, description="")
-                            )
-                        else:
-                            groups[current_group].append(task_name)
+            # Parse task lines when in a task section
+            if in_task_section and current_group is not None:
+                # Task lines format: "taskName - description", or only the name. The root project's
+                # list also names every subproject's tasks (app:build), which are left out.
+                if task_match := re.match(r"^([^\s:]+)(?:\s+-\s+(.+))?$", line_stripped):
+                    task_name = task_match.group(1)
+                    if include_descriptions:
+                        groups[current_group].append(
+                            TaskWithDescription(name=task_name, description=task_match.group(2) or "")
+                        )
+                    else:
+                        groups[current_group].append(task_name)
 
-            # Convert to list of GroupedTasks, optionally filtering by group name
-            result = []
-            for group_name, task_list in groups.items():
-                # Filter by group if specified (case-insensitive)
-                if group is not None and group_name.lower() != group.lower():
-                    continue
+        # Convert to list of GroupedTasks, optionally filtering by group name
+        result = []
+        for group_name, task_list in groups.items():
+            # Filter by group if specified (case-insensitive)
+            if group is not None and group_name.lower() != group.lower():
+                continue
+            if task_list:
                 result.append(GroupedTasks(group=group_name, tasks=task_list))
 
-            return result
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Failed to list tasks for project {project}: {e.stderr}") from e
+        return result
 
     async def run_task(
         self,
@@ -1006,7 +839,8 @@ class GradleWrapper:
                      terminated if it exceeds this duration.
 
         Returns:
-            Dictionary with 'success' (bool) and 'error' (ErrorInfo or None).
+            Dictionary with 'success' (bool), 'error' (ErrorInfo or None), 'output' (str, what the
+            build printed, condensed), 'omitted_lines' (int) and 'build_id' (str, names the full log).
 
         Raises:
             ValueError: If any task is a cleaning task.
@@ -1053,12 +887,10 @@ class GradleWrapper:
             daemon_monitor: Optional DaemonMonitor for logging to the dashboard.
 
         Returns:
-            Dictionary with 'success', 'error' keys.
-            - success (bool): True if clean completed successfully
-            - error (ErrorInfo or None): Structured error if clean failed, None otherwise
+            Dictionary with the same keys as `run_task`.
 
         Raises:
-            subprocess.CalledProcessError: If Gradle command fails.
+            RuntimeError: If Gradle command fails.
         """
         # Root project if project is None, empty, or ":"
         is_root = project is None or project == "" or project == ":"
@@ -1093,7 +925,8 @@ class GradleWrapper:
             daemon_monitor: Optional DaemonMonitor for logging to the dashboard.
 
         Returns:
-            Dictionary with 'success' (bool) and 'error' (ErrorInfo or None).
+            Dictionary with 'success' (bool), 'error' (ErrorInfo or None), 'output' (str, what the
+            build printed, condensed), 'omitted_lines' (int) and 'build_id' (str, names the full log).
 
         Raises:
             asyncio.CancelledError: If the client cancels the call. Gradle is stopped first.
@@ -1106,6 +939,23 @@ class GradleWrapper:
             build_id = _log_store.start_build(label)
 
         progress = BuildProgress(label)
+        started_at = time.time()
+        # What each stream printed, and both in the order they arrived
+        stdout_lines: deque[str] = deque(maxlen=MAX_KEPT_LINES)
+        stderr_lines: deque[str] = deque(maxlen=MAX_KEPT_LINES)
+        all_lines: deque[str] = deque(maxlen=MAX_KEPT_LINES)
+
+        def result(error: ErrorInfo | None) -> dict:
+            output, omitted = condense_output(list(all_lines))
+            return {
+                "success": error is None,
+                "error": error,
+                "output": output,
+                "omitted_lines": omitted,
+                "build_id": build_id,
+            }
+
+        readers: list[asyncio.Task[None]] = []
         reporter: asyncio.Task[None] | None = None
         process: asyncio.subprocess.Process | None = None
         try:
@@ -1116,9 +966,9 @@ class GradleWrapper:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                limit=MAX_OUTPUT_LINE_BYTES,
                 env=self._build_execution_environment(),
             )
+            _running_processes.add(process)
 
             # Notify dashboard that a task started (may have spawned a new daemon)
             if _emit_daemons_changed:
@@ -1130,134 +980,119 @@ class GradleWrapper:
             if ctx:
                 reporter = asyncio.create_task(_report_progress(ctx, progress))
 
-            stdout_lines: list[str] = []
-            stderr_lines: list[str] = []
-
             async def read_stream(
-                stream: asyncio.StreamReader, lines: list[str], is_stderr: bool = False
+                stream: asyncio.StreamReader, lines: deque[str], is_stderr: bool = False
             ) -> None:
-                while line := await stream.readline():
-                    decoded = line.decode(errors="replace").rstrip()
-                    lines.append(decoded)
-                    progress.observe(decoded)
-                    if decoded.strip():
-                        logger.debug(decoded)
-                        # Log to shared log_store for dashboard
-                        if _log_store:
-                            _log_store.add_log(
-                                decoded, _classify_gradle_log_level(decoded, is_stderr)
-                            )
+                async for line in _read_lines(stream):
+                    lines.append(line)
+                    all_lines.append(line)
+                    progress.observe(line)
+                    if line:
+                        logger.debug(line)
+                    # Log to shared log_store for dashboard
+                    if _log_store:
+                        level = _classify_gradle_log_level(line, is_stderr)
+                        _log_store.add_log(line, level, build_id)
 
             assert process.stdout is not None and process.stderr is not None
+            readers = [
+                asyncio.create_task(read_stream(process.stdout, stdout_lines)),
+                asyncio.create_task(read_stream(process.stderr, stderr_lines, True)),
+            ]
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        read_stream(process.stdout, stdout_lines),
-                        read_stream(process.stderr, stderr_lines, True),
-                    ),
-                    timeout=timeout or None,
-                )
+                await asyncio.wait_for(process.wait(), timeout=timeout or None)
             except TimeoutError:
                 message = f"{kind} timed out after {timeout} seconds"
                 logger.warning(f"{message}, terminating process...")
                 if daemon_monitor:
                     daemon_monitor.add_log("gradle", message, "ERROR")
-                return {"success": False, "error": _simple_error(message)}
-            await process.wait()
+                await _terminate_process(process)
+                await asyncio.wait(readers, timeout=OUTPUT_DRAIN_SECONDS)
+                return result(_simple_error(message))
+            await asyncio.wait(readers, timeout=OUTPUT_DRAIN_SECONDS)
 
             if process.returncode == 0:
                 logger.info(f"{kind} {label} completed successfully")
-                return {"success": True, "error": None}
+                return result(None)
 
-            error_info = self._extract_structured_error(
-                "\n".join(stdout_lines), "\n".join(stderr_lines), f"{kind} failed"
+            # Reads test reports from disk, so keep it off the event loop
+            error_info = await asyncio.to_thread(
+                self._extract_structured_error,
+                "\n".join(stdout_lines),
+                "\n".join(stderr_lines),
+                f"{kind} failed",
+                started_at,
             )
             logger.error(f"{kind} {label} failed: {error_info.summary}")
-            return {"success": False, "error": error_info}
+            return result(error_info)
 
         except Exception as e:
             logger.error(f"{kind} {label} failed with exception: {e}")
-            return {"success": False, "error": _simple_error(str(e))}
+            return result(_simple_error(str(e) or type(e).__name__))
         finally:
             # Also runs when the client cancels, so no build is left running unattended
             if reporter:
                 reporter.cancel()
             if process:
                 await _terminate_process(process)
+                _running_processes.discard(process)
+            for reader in readers:
+                reader.cancel()
             if build_id and _log_store:
                 _log_store.end_build(build_id)
+            if process and _emit_daemons_changed:
+                _emit_daemons_changed()
 
     async def daemon_status(self) -> dict:
-        """Get status of Gradle daemons.
+        """Get status of the daemons of this project's Gradle version.
 
         Returns:
-            dict with 'success' bool, 'output' str (daemon status info), and optional 'error' str.
+            dict with 'success' bool, 'output' str (raw status), 'daemons' and 'stopped' (lists of
+            DaemonStatus), 'memory_mb' (dict of PID to memory in use), and 'error' (str or None).
         """
-        cmd = [str(self.wrapper_script), "--status"]
-
-        logger.info(f"Executing: {' '.join(cmd)}")
-
+        status: dict = {"output": "", "daemons": [], "stopped": [], "memory_mb": {}}
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(self.project_root),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._build_execution_environment(),
+            code, stdout, stderr = await self._run_command(
+                ["--status"], DAEMON_COMMAND_TIMEOUT_SECONDS
             )
-
-            stdout, stderr = await process.communicate()
-            stdout_str = stdout.decode() if stdout else ""
-            stderr_str = stderr.decode() if stderr else ""
-
-            if process.returncode == 0:
-                logger.info("Daemon status retrieved successfully")
-                return {"success": True, "output": stdout_str, "error": None}
-            else:
-                error_message = stderr_str or stdout_str or "Failed to get daemon status"
-                logger.error(f"Daemon status failed: {error_message}")
-                return {"success": False, "output": stdout_str, "error": error_message}
         except Exception as e:
             logger.error(f"Daemon status failed with exception: {e}")
-            return {"success": False, "output": "", "error": str(e)}
+            return {**status, "success": False, "error": str(e)}
+
+        status["output"] = stdout
+        if code != 0:
+            error = stderr.strip() or stdout.strip() or "Failed to get daemon status"
+            logger.error(f"Daemon status failed: {error}")
+            return {**status, "success": False, "error": error}
+
+        found = parse_daemon_status(stdout)
+        status["daemons"] = [d for d in found if d.is_running]
+        status["stopped"] = [d for d in found if not d.is_running]
+        status["memory_mb"] = await asyncio.to_thread(
+            read_memory_mb, [d.pid for d in status["daemons"]]
+        )
+        return {**status, "success": True, "error": None}
 
     async def stop_daemon(self) -> dict:
-        """Stop all Gradle daemons.
+        """Stop all daemons of this project's Gradle version.
 
         Returns:
-            dict with 'success' bool and optional 'error' str.
+            dict with 'success' bool, 'output' str (what Gradle said), and 'error' (str or None).
         """
-        cmd = [str(self.wrapper_script), "--stop"]
-
-        logger.info(f"Executing: {' '.join(cmd)}")
-
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(self.project_root),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._build_execution_environment(),
+            code, stdout, stderr = await self._run_command(
+                ["--stop"], DAEMON_COMMAND_TIMEOUT_SECONDS
             )
-
-            stdout, stderr = await process.communicate()
-            stdout_str = stdout.decode() if stdout else ""
-            stderr_str = stderr.decode() if stderr else ""
-
-            if process.returncode == 0:
-                logger.info("Gradle daemons stopped successfully")
-                return {"success": True, "error": None}
-            else:
-                error_message = self._extract_error_message(
-                    stdout_str, stderr_str, "Failed to stop daemons"
-                )
-                logger.error(f"Stop daemon failed: {error_message}")
-                return {"success": False, "error": error_message}
         except Exception as e:
             logger.error(f"Stop daemon failed with exception: {e}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "output": "", "error": str(e)}
+
+        if code != 0:
+            error = stderr.strip() or stdout.strip() or "Failed to stop daemons"
+            logger.error(f"Stop daemon failed: {error}")
+            return {"success": False, "output": stdout, "error": error}
+        output, _ = condense_output(stdout.splitlines())
+        return {"success": True, "output": output, "error": None}
 
     def get_config(self) -> dict:
         """Get current Gradle configuration including memory settings.
