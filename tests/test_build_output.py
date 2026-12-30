@@ -237,7 +237,8 @@ def test_kotlin_warnings_do_not_crowd_out_the_output():
     assert omitted == 50
 
     output, _ = condense_output(lines, root=Path("/p"), failed=True)
-    assert "w: " not in output and "from the build" in output
+    assert output.endswith("from the build: out.txt\n… 60 Kotlin warnings left out …")
+    assert "w: " not in output
 
 
 def test_gradle_notices_are_dropped():

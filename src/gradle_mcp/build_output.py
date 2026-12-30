@@ -362,6 +362,7 @@ _NOISE = re.compile(
     rf"{re.escape(_WELCOME_END)}|"
     r"\[Incubating\] Problems report|"
     r".* is an incubating feature\.$|"
+    r"Timed out waiting for finished message from client|"
     r"Deprecated Gradle features were used in this build|"
     r"You can use '--warning-mode all'|"
     r"For more on this, please refer to https://docs\.gradle\.org/|"
@@ -436,7 +437,8 @@ def condense_output(
             kept.append(shorten(line, MAX_OUTPUT_LINE_CHARS))
 
     if hidden_warnings:
-        kept.append(f"… {_count(hidden_warnings, 'more Kotlin warning')} left out …")
+        noun = "more Kotlin warning" if warnings else "Kotlin warning"
+        kept.append(f"… {_count(hidden_warnings, noun)} left out …")
     if sum(len(line) + 1 for line in kept) <= max_chars:
         return "\n".join(kept), hidden_warnings
 
