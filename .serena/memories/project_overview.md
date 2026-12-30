@@ -10,7 +10,7 @@ Gradle MCP Server is a Model Context Protocol (MCP) server that provides tools t
 - **clean** - Clean build artifacts (separate from run_task for safety)
 
 ## Tech Stack
-- **Language**: Python 3.10+
+- **Language**: Python 3.11+
 - **Framework**: FastMCP 2.0+ (MCP protocol implementation)
 - **Data Validation**: Pydantic 2.0+
 - **Build System**: Hatchling

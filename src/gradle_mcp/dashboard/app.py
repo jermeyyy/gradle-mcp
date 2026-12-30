@@ -303,6 +303,11 @@ class DashboardServer:
             """Run the Flask-SocketIO server."""
             import logging
 
+            import flask.cli
+
+            # Flask prints its banner to stdout, which is the MCP protocol channel
+            flask.cli.show_server_banner = lambda *args: None
+
             # Disable verbose logging
             log = logging.getLogger("werkzeug")
             log.setLevel(logging.ERROR)

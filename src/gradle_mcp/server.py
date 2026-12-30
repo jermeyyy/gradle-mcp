@@ -1,9 +1,20 @@
 """MCP Server for running Gradle tasks."""
 
+import asyncio
+import json
 import os
+import sys
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from fastmcp import Context, FastMCP
+from fastmcp import Context, FastMCP, Skill
+from fastmcp.exceptions import ToolError
+from fastmcp.skills.provider import SkillCatalogProvider
+from fastmcp.tools.feedback import FeedbackReport, create_feedback_tool
+from fastmcp.utilities.tasks import TaskConfig
+from fastmcp_tasks import TasksExtension
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
 from gradle_mcp.dashboard import DaemonMonitor, DashboardServer
@@ -26,6 +37,9 @@ Use these tools instead of running `./gradlew` or `gradle` commands directly in 
 - Always use `clean` tool for cleaning operations, never `run_task` with clean tasks
 - Use qualified task names (e.g., ':app:build') when targeting specific subprojects
 - Pass '--info' or '--debug' in args for verbose output when troubleshooting
+- `run_task` and `clean` report progress while they run. Long silent stretches are normal
+- Clients that support MCP background tasks can run `run_task` and `clean` in the background
+- When a build fails, follow the `fix-gradle-build` skill (`skill://fix-gradle-build/SKILL.md`)
 
 ## Available Tools
 
@@ -76,10 +90,37 @@ The following environment variables are supported:
 - `GRADLE_WRAPPER`: Custom path to Gradle wrapper script (auto-detected if not set)
 - `GRADLE_OPTS`: JVM options for the Gradle client (passed to Gradle automatically)
 - `JAVA_OPTS`: General Java options (may affect Gradle execution)
+- `GRADLE_MCP_FEEDBACK_FILE`: If set, adds a `submit_feedback` tool that appends reports to this file
 """
 
 # Initialize FastMCP server
-mcp = FastMCP(name="gradle-mcp", instructions=MCP_INSTRUCTIONS)
+mcp = FastMCP(
+    name="gradle-mcp",
+    instructions=MCP_INSTRUCTIONS,
+    providers=[SkillCatalogProvider([Skill.from_package("gradle_mcp", "skills/fix-gradle-build")])],
+)
+
+# Lets clients that support MCP background tasks start a build and poll for its result.
+# Task state must outlive a long build, so keep it for longer than the default 15 minutes.
+mcp.add_extension(TasksExtension(execution_ttl=timedelta(hours=2)))
+
+# Builds run in the background only if the client asks for it
+BUILD_TASK_CONFIG = TaskConfig(mode="optional", poll_interval=timedelta(seconds=3))
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
+
+
+def _save_feedback(report: FeedbackReport) -> None:
+    """Append an agent's feedback report to the file in GRADLE_MCP_FEEDBACK_FILE."""
+    path = Path(os.environ["GRADLE_MCP_FEEDBACK_FILE"]).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"timestamp": datetime.now(UTC).isoformat(), **asdict(report)}
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+if os.getenv("GRADLE_MCP_FEEDBACK_FILE"):
+    mcp.add_tool(create_feedback_tool(handler=_save_feedback))
 
 # Global dashboard components
 _dashboard_server: DashboardServer | None = None
@@ -119,6 +160,14 @@ class TaskResult(BaseModel):
 
     success: bool
     error: ErrorInfo | None = None
+
+
+def _failure(summary: str) -> TaskResult:
+    """Build a failed TaskResult that has only a summary."""
+    return TaskResult(
+        success=False,
+        error=ErrorInfo(summary=summary, failed_tasks=[], compilation_errors=[]),
+    )
 
 
 class DaemonStatusResult(BaseModel):
@@ -229,7 +278,7 @@ def _get_gradle_wrapper(ctx: Context | None = None) -> GradleWrapper:
     return gradle
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def list_projects(ctx: Context) -> list[ProjectInfo]:
     """List all Gradle projects in the workspace.
 
@@ -239,7 +288,7 @@ async def list_projects(ctx: Context) -> list[ProjectInfo]:
     try:
         await ctx.info("Listing all Gradle projects")
         gradle = _get_gradle_wrapper(ctx)
-        projects = gradle.list_projects()
+        projects = await asyncio.to_thread(gradle.list_projects)
         await ctx.info(f"Found {len(projects)} projects: {', '.join(p.name for p in projects)}")
         return [
             ProjectInfo(
@@ -250,10 +299,10 @@ async def list_projects(ctx: Context) -> list[ProjectInfo]:
             for p in projects
         ]
     except Exception as e:
-        raise ValueError(f"Failed to list projects: {str(e)}") from e
+        raise ToolError(f"Failed to list projects: {e}") from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def list_project_tasks(
     project: str | None = None,
     include_descriptions: bool = False,
@@ -284,7 +333,9 @@ async def list_project_tasks(
         gradle = _get_gradle_wrapper(ctx)
         # Normalize root project: None, empty, or ":" all mean root
         project_arg = project if project and project != "" else ":"
-        grouped_tasks = gradle.list_tasks(project_arg, include_descriptions, group)
+        grouped_tasks = await asyncio.to_thread(
+            gradle.list_tasks, project_arg, include_descriptions, group
+        )
         if ctx:
             total_tasks = sum(len(g.tasks) for g in grouped_tasks)
             group_info = f" (filtered by group '{group}')" if group else ""
@@ -294,25 +345,32 @@ async def list_project_tasks(
 
         # Convert to response model
         result = []
-        for group in grouped_tasks:
+        tasks: list[TaskWithDescriptionInfo] | list[str]
+        for grouped in grouped_tasks:
             if include_descriptions:
                 # Tasks are TaskWithDescription objects
                 tasks = [
                     TaskWithDescriptionInfo(name=t.name, description=t.description)
-                    for t in group.tasks
+                    for t in grouped.tasks
                 ]
             else:
                 # Tasks are already strings
-                tasks = group.tasks
+                tasks = grouped.tasks
 
-            result.append(GroupedTasksInfo(group=group.group, tasks=tasks))
+            result.append(GroupedTasksInfo(group=grouped.group, tasks=tasks))
 
         return result
     except Exception as e:
-        raise ValueError(f"Failed to list tasks: {str(e)}") from e
+        raise ToolError(f"Failed to list tasks: {e}") from e
 
 
-@mcp.tool()
+@mcp.tool(
+    task=BUILD_TASK_CONFIG,
+    # A task can do anything the build defines, such as publishing, so claim no safety here
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
+    ),
+)
 async def run_task(
     task: str | list[str],
     args: list[str] | None = None,
@@ -345,13 +403,7 @@ async def run_task(
         # run_task handles multiple tasks and progress reporting
         result = await gradle.run_task(tasks, args, ctx, daemon_monitor=daemon_monitor)
 
-        # Log Gradle output
         if ctx:
-            if result.get("stdout"):
-                await ctx.debug(f"Gradle stdout:\n{result['stdout']}")
-            if result.get("stderr"):
-                await ctx.debug(f"Gradle stderr:\n{result['stderr']}")
-
             if result["success"]:
                 await ctx.info(f"Task(s) {task_str} completed successfully")
             else:
@@ -362,23 +414,18 @@ async def run_task(
             error=result.get("error"),
         )
     except ValueError as e:
-        # Task is a cleaning task
-        raise ValueError(str(e)) from e
+        # A cleaning task or a blocked argument: tell the agent what to change
+        raise ToolError(str(e)) from e
     except Exception as e:
-        # Report error progress
-        if ctx:
-            await ctx.report_progress(progress=100, total=100)
-        return TaskResult(
-            success=False,
-            error=ErrorInfo(
-                summary=str(e),
-                failed_tasks=[],
-                compilation_errors=[],
-            ),
-        )
+        return _failure(str(e))
 
 
-@mcp.tool()
+@mcp.tool(
+    task=BUILD_TASK_CONFIG,
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+    ),
+)
 async def clean(
     project: str | None = None,
     ctx: Context | None = None,
@@ -402,13 +449,7 @@ async def clean(
         # clean now handles progress reporting internally by parsing Gradle output
         result = await gradle.clean(project, ctx, daemon_monitor=daemon_monitor)
 
-        # Log Gradle output
         if ctx:
-            if result.get("stdout"):
-                await ctx.debug(f"Gradle stdout:\n{result['stdout']}")
-            if result.get("stderr"):
-                await ctx.debug(f"Gradle stderr:\n{result['stderr']}")
-
             if result["success"]:
                 await ctx.info(f"Clean completed successfully for project {project or 'root'}")
             else:
@@ -422,17 +463,10 @@ async def clean(
             error=result.get("error"),
         )
     except Exception as e:
-        return TaskResult(
-            success=False,
-            error=ErrorInfo(
-                summary=str(e),
-                failed_tasks=[],
-                compilation_errors=[],
-            ),
-        )
+        return _failure(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def daemon_status(ctx: Context | None = None) -> DaemonStatusResult:
     """Get status of Gradle daemon(s).
 
@@ -493,7 +527,11 @@ async def daemon_status(ctx: Context | None = None) -> DaemonStatusResult:
         )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+    )
+)
 async def stop_daemon(ctx: Context | None = None) -> TaskResult:
     """Stop all Gradle daemons.
 
@@ -516,18 +554,14 @@ async def stop_daemon(ctx: Context | None = None) -> TaskResult:
             else:
                 await ctx.error("Failed to stop daemons", extra={"error": result.get("error")})
 
-        return TaskResult(
-            success=result["success"],
-            error=result.get("error"),
-        )
+        if result["success"]:
+            return TaskResult(success=True)
+        return _failure(result.get("error") or "Failed to stop daemons")
     except Exception as e:
-        return TaskResult(
-            success=False,
-            error=str(e),
-        )
+        return _failure(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_gradle_config(ctx: Context | None = None) -> GradleConfigResult:
     """Get current Gradle configuration including memory settings.
 
@@ -576,12 +610,12 @@ async def get_gradle_config(ctx: Context | None = None) -> GradleConfigResult:
 
 def main() -> None:
     """Run the MCP server."""
-    # Start the dashboard in the background
+    # Start the dashboard in the background. Stdout carries MCP messages, so report on stderr
     try:
         dashboard_url = _start_dashboard()
-        print(f"🐘 Gradle MCP Dashboard: {dashboard_url}")
+        print(f"🐘 Gradle MCP Dashboard: {dashboard_url}", file=sys.stderr)
     except Exception as e:
-        print(f"⚠️  Failed to start dashboard: {e}")
+        print(f"⚠️  Failed to start dashboard: {e}", file=sys.stderr)
 
     # Run the MCP server
     mcp.run()

@@ -4,12 +4,15 @@ import asyncio
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import anyio
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
@@ -98,6 +101,140 @@ class ErrorInfo(BaseModel):
     summary: str  # e.g., "Build failed: 2 tasks failed with 12 compilation errors"
     failed_tasks: list[FailedTask]  # List of failed tasks
     compilation_errors: list[CompilationError]  # Deduplicated, first occurrence only
+
+
+# Longest single line of Gradle output we accept (asyncio's default of 64 KiB is too short)
+MAX_OUTPUT_LINE_BYTES = 16 * 1024 * 1024
+
+# How often a running build checks for progress, and how long it may stay silent
+PROGRESS_INTERVAL_SECONDS = 1.0
+PROGRESS_HEARTBEAT_SECONDS = 15.0
+
+# How long a cancelled or timed-out build gets to stop before it is killed
+TERMINATE_GRACE_SECONDS = 5.0
+
+
+def _simple_error(summary: str) -> ErrorInfo:
+    """Build an ErrorInfo that has only a summary."""
+    return ErrorInfo(summary=summary, failed_tasks=[], compilation_errors=[])
+
+
+class BuildProgress:
+    """Tracks how far a Gradle build has come, based on its plain console output.
+
+    Gradle prints a task's line when the task first writes output or finishes, not when it
+    starts. So the last line seen doesn't always name the task that is running now.
+    """
+
+    TASK_LINE = re.compile(r"^> Task (:\S+)")
+
+    def __init__(self, label: str) -> None:
+        """Initialize progress for a build.
+
+        Args:
+            label: Task names the build was started with.
+        """
+        self.tasks_seen = 0
+        self.label = label
+        self.last_task: str | None = None
+        self._started = time.monotonic()
+
+    def observe(self, line: str) -> None:
+        """Update progress from one line of Gradle output."""
+        if match := self.TASK_LINE.match(line):
+            self.tasks_seen += 1
+            self.last_task = match.group(1)
+
+    def message(self) -> str:
+        """Describe the current state in one short line."""
+        elapsed = int(time.monotonic() - self._started)
+        if self.last_task is None:
+            return f"Running {self.label} ({elapsed}s, no task finished yet)"
+        return f"Running {self.label} ({elapsed}s, {self.tasks_seen} tasks, last: {self.last_task})"
+
+
+async def _report_progress(ctx: "Context", progress: BuildProgress) -> None:
+    """Send progress to the client until cancelled.
+
+    Reports at most once per interval while tasks advance, and sends a heartbeat when one task
+    runs for long, so clients that time out on silence keep waiting. Gradle doesn't announce how
+    many tasks a build has, so no total is sent.
+    """
+    sent = 0
+    reported_tasks = -1
+    last_report = 0.0
+    while True:
+        now = time.monotonic()
+        advanced = progress.tasks_seen != reported_tasks
+        if advanced or now - last_report >= PROGRESS_HEARTBEAT_SECONDS:
+            sent += 1
+            reported_tasks = progress.tasks_seen
+            last_report = now
+            try:
+                # The value must grow with every report, also on a heartbeat
+                await ctx.report_progress(progress=sent, message=progress.message())
+            except Exception as e:
+                logger.debug(f"Stopped reporting progress: {e}")
+                return
+        await asyncio.sleep(PROGRESS_INTERVAL_SECONDS)
+
+
+def _signal_group(process: asyncio.subprocess.Process, force: bool) -> bool:
+    """Signal a build's process group.
+
+    The group holds the wrapper and any children it started. Gradle daemons detach into their own
+    session, so they and other builds are not affected.
+
+    Args:
+        process: Process started with start_new_session=True, so its PID is the group ID.
+        force: Kill instead of asking the processes to stop.
+
+    Returns:
+        True if the group still had running processes.
+    """
+    if sys.platform == "win32":
+        if process.returncode is not None:
+            return False
+        if force:
+            process.kill()
+        else:
+            process.terminate()
+        return True
+    try:
+        os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        return True
+    except (ProcessLookupError, PermissionError):
+        # macOS answers with a permission error when only exited processes are left
+        return False
+
+
+def _group_is_running(process: asyncio.subprocess.Process) -> bool:
+    """Check whether a build's wrapper or any of its children still runs."""
+    if process.returncode is None:
+        return True
+    if sys.platform == "win32":
+        return False
+    try:
+        os.killpg(process.pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+async def _terminate_build(process: asyncio.subprocess.Process) -> None:
+    """Stop an unfinished build and its child processes, first gracefully and then by force."""
+    if not _signal_group(process, force=False):
+        return
+    # Shielded, because the surrounding call may already be cancelled
+    with anyio.CancelScope(shield=True):
+        deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+        while _group_is_running(process):
+            if time.monotonic() >= deadline:
+                logger.warning("Process did not terminate gracefully, killing...")
+                _signal_group(process, force=True)
+                break
+            await asyncio.sleep(0.05)
+        await process.wait()
 
 
 def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
@@ -736,6 +873,7 @@ class GradleWrapper:
             result = subprocess.run(
                 [str(self.wrapper_script), "projects", "-q"],
                 cwd=str(self.project_root),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -813,6 +951,7 @@ class GradleWrapper:
             result = subprocess.run(
                 [str(self.wrapper_script), task_cmd, "--all"],
                 cwd=str(self.project_root),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -901,7 +1040,7 @@ class GradleWrapper:
                      terminated if it exceeds this duration.
 
         Returns:
-            Dictionary with 'success' (bool) and 'error' (str or None).
+            Dictionary with 'success' (bool) and 'error' (ErrorInfo or None).
 
         Raises:
             ValueError: If any task is a cleaning task.
@@ -928,143 +1067,7 @@ class GradleWrapper:
         if args:
             cmd.extend(args)
 
-        logger.info(f"Executing: {' '.join(cmd)}")
-
-        # Track this build in the dashboard
-        build_id = None
-        try:
-            build_id = _log_store.start_build(" ".join(task_list))
-        except Exception:
-            pass
-
-        process: asyncio.subprocess.Process | None = None
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(self.project_root),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._build_execution_environment(),
-            )
-
-            # Notify dashboard that a task started (may have spawned a new daemon)
-            if _emit_daemons_changed:
-                try:
-                    _emit_daemons_changed()
-                except Exception:
-                    pass
-
-            # Stream output in real-time while collecting it
-            stdout_lines: list[str] = []
-            stderr_lines: list[str] = []
-
-            async def read_stream(
-                stream: asyncio.StreamReader, lines: list[str], is_stderr: bool = False
-            ) -> None:
-                while True:
-                    line = await stream.readline()
-                    if not line:
-                        break
-                    decoded = line.decode().rstrip()
-                    lines.append(decoded)
-                    # Log to shared log_store for dashboard
-                    if _log_store and decoded.strip():
-                        level = _classify_gradle_log_level(decoded, is_stderr)
-                        _log_store.add_log(decoded, level)
-
-            # Handle timeout with streaming
-            try:
-                if timeout:
-                    await asyncio.wait_for(
-                        asyncio.gather(
-                            read_stream(process.stdout, stdout_lines, False),
-                            read_stream(process.stderr, stderr_lines, True),
-                        ),
-                        timeout=timeout,
-                    )
-                else:
-                    await asyncio.gather(
-                        read_stream(process.stdout, stdout_lines, False),
-                        read_stream(process.stderr, stderr_lines, True),
-                    )
-                await process.wait()
-            except asyncio.TimeoutError:
-                # Graceful termination first
-                logger.warning(f"Task timed out after {timeout} seconds, terminating process...")
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    # Force kill if graceful termination fails
-                    logger.warning("Process did not terminate gracefully, killing...")
-                    process.kill()
-                    await process.wait()
-                if daemon_monitor:
-                    daemon_monitor.add_log("gradle", f"Task timed out after {timeout} seconds", "ERROR")
-                return {"success": False, "error": f"Task timed out after {timeout} seconds"}
-
-            stdout = "\n".join(stdout_lines)
-            stderr = "\n".join(stderr_lines)
-
-            # Log output for debugging
-            for line in stdout_lines:
-                if line.strip():
-                    logger.debug(line)
-            for line in stderr_lines:
-                if line.strip():
-                    logger.debug(line)
-
-            # Report progress if context is available (final progress)
-            if ctx:
-                await ctx.report_progress(progress=100, total=100)
-
-            if process.returncode == 0:
-                logger.info(f"Task {task_list} completed successfully")
-                # End build tracking
-                if build_id and _log_store:
-                    try:
-                        _log_store.end_build(build_id)
-                    except Exception:
-                        pass
-                return {"success": True, "error": None}
-            else:
-                # Extract structured error information
-                error_info = self._extract_structured_error(stdout, stderr, "Task failed")
-                logger.error(f"Task {task_list} failed: {error_info.summary}")
-                # End build tracking
-                if build_id and _log_store:
-                    try:
-                        _log_store.end_build(build_id)
-                    except Exception:
-                        pass
-                return {"success": False, "error": error_info}
-
-        except Exception as e:
-            # Ensure process cleanup on any exception
-            if process and process.returncode is None:
-                logger.warning(f"Exception occurred, cleaning up process: {e}")
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    process.kill()
-                    await process.wait()
-            logger.error(f"Task {task_list} failed with exception: {e}")
-            # End build tracking
-            if build_id and _log_store:
-                try:
-                    _log_store.end_build(build_id)
-                except Exception:
-                    pass
-            # Return structured error for exceptions
-            return {
-                "success": False,
-                "error": ErrorInfo(
-                    summary=str(e),
-                    failed_tasks=[],
-                    compilation_errors=[],
-                ),
-            }
+        return await self._run_build(cmd, " ".join(task_list), "Task", ctx, timeout, daemon_monitor)
 
     async def clean(
         self,
@@ -1085,7 +1088,7 @@ class GradleWrapper:
         Returns:
             Dictionary with 'success', 'error' keys.
             - success (bool): True if clean completed successfully
-            - error (str or None): Error message if clean failed, None otherwise
+            - error (ErrorInfo or None): Structured error if clean failed, None otherwise
 
         Raises:
             subprocess.CalledProcessError: If Gradle command fails.
@@ -1097,22 +1100,57 @@ class GradleWrapper:
         # Use --console=plain for clean, parseable output without ANSI codes
         cmd = [str(self.wrapper_script), "--console=plain", f"{project_arg}clean"]
 
+        return await self._run_build(
+            cmd, f"{project_arg}clean", "Clean", ctx, timeout, daemon_monitor
+        )
+
+    async def _run_build(
+        self,
+        cmd: list[str],
+        label: str,
+        kind: str,
+        ctx: "Context | None",
+        timeout: int | None,
+        daemon_monitor: "DaemonMonitor | None",
+    ) -> dict:
+        """Run a Gradle build, streaming its output to the dashboard and progress to the client.
+
+        Args:
+            cmd: Full command line to execute.
+            label: Task names shown in the dashboard and in progress messages.
+            kind: "Task" or "Clean", used in log and error messages.
+            ctx: Optional FastMCP Context for progress reporting.
+            timeout: Optional timeout in seconds.
+            daemon_monitor: Optional DaemonMonitor for logging to the dashboard.
+
+        Returns:
+            Dictionary with 'success' (bool) and 'error' (ErrorInfo or None).
+
+        Raises:
+            asyncio.CancelledError: If the client cancels the call. Gradle is stopped first.
+        """
         logger.info(f"Executing: {' '.join(cmd)}")
 
         # Track this build in the dashboard
-        build_id = None
-        try:
-            build_id = _log_store.start_build(f"{project_arg}clean")
-        except Exception:
-            pass
+        build_id: str | None = None
+        if _log_store:
+            build_id = _log_store.start_build(label)
 
+        progress = BuildProgress(label)
+        reporter: asyncio.Task[None] | None = None
         process: asyncio.subprocess.Process | None = None
+        finished = False
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self.project_root),
+                # The server's own stdin carries MCP messages, so Gradle must not inherit it
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=MAX_OUTPUT_LINE_BYTES,
+                # Own process group, so that stopping the build also stops the wrapper's children
+                start_new_session=True,
                 env=self._build_execution_environment(),
             )
 
@@ -1123,124 +1161,66 @@ class GradleWrapper:
                 except Exception:
                     pass
 
-            # Stream output in real-time while collecting it
+            if ctx:
+                reporter = asyncio.create_task(_report_progress(ctx, progress))
+
             stdout_lines: list[str] = []
             stderr_lines: list[str] = []
 
             async def read_stream(
                 stream: asyncio.StreamReader, lines: list[str], is_stderr: bool = False
             ) -> None:
-                while True:
-                    line = await stream.readline()
-                    if not line:
-                        break
-                    decoded = line.decode().rstrip()
+                while line := await stream.readline():
+                    decoded = line.decode(errors="replace").rstrip()
                     lines.append(decoded)
-                    # Log to shared log_store for dashboard
-                    if _log_store and decoded.strip():
-                        level = _classify_gradle_log_level(decoded, is_stderr)
-                        _log_store.add_log(decoded, level)
+                    progress.observe(decoded)
+                    if decoded.strip():
+                        logger.debug(decoded)
+                        # Log to shared log_store for dashboard
+                        if _log_store:
+                            _log_store.add_log(
+                                decoded, _classify_gradle_log_level(decoded, is_stderr)
+                            )
 
-            # Handle timeout with streaming
+            assert process.stdout is not None and process.stderr is not None
             try:
-                if timeout:
-                    await asyncio.wait_for(
-                        asyncio.gather(
-                            read_stream(process.stdout, stdout_lines, False),
-                            read_stream(process.stderr, stderr_lines, True),
-                        ),
-                        timeout=timeout,
-                    )
-                else:
-                    await asyncio.gather(
-                        read_stream(process.stdout, stdout_lines, False),
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        read_stream(process.stdout, stdout_lines),
                         read_stream(process.stderr, stderr_lines, True),
-                    )
-                await process.wait()
-            except asyncio.TimeoutError:
-                # Graceful termination first
-                logger.warning(f"Clean timed out after {timeout} seconds, terminating process...")
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    # Force kill if graceful termination fails
-                    logger.warning("Process did not terminate gracefully, killing...")
-                    process.kill()
-                    await process.wait()
+                    ),
+                    timeout=timeout or None,
+                )
+            except TimeoutError:
+                message = f"{kind} timed out after {timeout} seconds"
+                logger.warning(f"{message}, terminating process...")
                 if daemon_monitor:
-                    daemon_monitor.add_log("gradle", f"Clean timed out after {timeout} seconds", "ERROR")
-                return {"success": False, "error": f"Clean timed out after {timeout} seconds"}
-
-            stdout = "\n".join(stdout_lines)
-            stderr = "\n".join(stderr_lines)
-
-            # Log output for debugging
-            for line in stdout_lines:
-                if line.strip():
-                    logger.debug(line)
-            for line in stderr_lines:
-                if line.strip():
-                    # Use appropriate log level based on content, not just stderr
-                    level = _classify_gradle_log_level(line, is_stderr=True)
-                    if level == "ERROR":
-                        logger.error(line)
-                    elif level == "WARN":
-                        logger.warning(line)
-                    else:
-                        logger.debug(line)
-
-            # Report progress if context is available (final progress)
-            if ctx:
-                await ctx.report_progress(progress=100, total=100)
+                    daemon_monitor.add_log("gradle", message, "ERROR")
+                return {"success": False, "error": _simple_error(message)}
+            await process.wait()
+            finished = True
 
             if process.returncode == 0:
-                logger.info(f"Clean completed successfully for project {project or 'root'}")
-                # End build tracking
-                if build_id and _log_store:
-                    try:
-                        _log_store.end_build(build_id)
-                    except Exception:
-                        pass
+                logger.info(f"{kind} {label} completed successfully")
                 return {"success": True, "error": None}
-            else:
-                # Extract structured error information
-                error_info = self._extract_structured_error(stdout, stderr, "Clean failed")
-                logger.error(f"Clean failed: {error_info.summary}")
-                # End build tracking
-                if build_id and _log_store:
-                    try:
-                        _log_store.end_build(build_id)
-                    except Exception:
-                        pass
-                return {"success": False, "error": error_info}
+
+            error_info = self._extract_structured_error(
+                "\n".join(stdout_lines), "\n".join(stderr_lines), f"{kind} failed"
+            )
+            logger.error(f"{kind} {label} failed: {error_info.summary}")
+            return {"success": False, "error": error_info}
 
         except Exception as e:
-            # Ensure process cleanup on any exception
-            if process and process.returncode is None:
-                logger.warning(f"Exception occurred, cleaning up process: {e}")
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    process.kill()
-                    await process.wait()
-            logger.error(f"Clean failed with exception: {e}")
-            # End build tracking
+            logger.error(f"{kind} {label} failed with exception: {e}")
+            return {"success": False, "error": _simple_error(str(e))}
+        finally:
+            # Also runs when the client cancels, so no build is left running unattended
+            if reporter:
+                reporter.cancel()
+            if process and not finished:
+                await _terminate_build(process)
             if build_id and _log_store:
-                try:
-                    _log_store.end_build(build_id)
-                except Exception:
-                    pass
-            # Return structured error for exceptions
-            return {
-                "success": False,
-                "error": ErrorInfo(
-                    summary=str(e),
-                    failed_tasks=[],
-                    compilation_errors=[],
-                ),
-            }
+                _log_store.end_build(build_id)
 
     async def daemon_status(self) -> dict:
         """Get status of Gradle daemons.
@@ -1256,6 +1236,7 @@ class GradleWrapper:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self.project_root),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=self._build_execution_environment(),
@@ -1290,6 +1271,7 @@ class GradleWrapper:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self.project_root),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=self._build_execution_environment(),

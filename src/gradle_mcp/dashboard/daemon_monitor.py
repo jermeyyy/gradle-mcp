@@ -100,6 +100,7 @@ class DaemonMonitor:
             result = subprocess.run(
                 [str(wrapper_script), "--status"],
                 cwd=str(self.project_root),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -232,14 +233,15 @@ class DaemonMonitor:
             session_id: ID of the session to end.
         """
         with self._lock:
-            if session_id in self._sessions:
-                session = self._sessions[session_id]
-                self.add_log(
-                    session.daemon_pid,
-                    f"Ended session {session_id} for task: {session.task}",
-                    "INFO",
-                )
-                del self._sessions[session_id]
+            session = self._sessions.pop(session_id, None)
+
+        # add_log takes the same lock, so it must be called after releasing it
+        if session:
+            self.add_log(
+                session.daemon_pid,
+                f"Ended session {session_id} for task: {session.task}",
+                "INFO",
+            )
 
     def get_active_sessions(self) -> list[DaemonSession]:
         """Get all active sessions.
@@ -280,6 +282,7 @@ class DaemonMonitor:
                     str(wrapper_script),
                     "--stop",
                     cwd=str(self.project_root),
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
