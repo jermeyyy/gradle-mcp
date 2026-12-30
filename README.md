@@ -457,6 +457,8 @@ uv sync --all-extras
 pytest tests/
 ```
 
+The tests in `tests/test_real_gradle.py` run real builds and are skipped if `gradle` is not on your `PATH`. GitHub Actions runs every test, including these, on each pull request.
+
 ### Code Quality
 
 ```bash
