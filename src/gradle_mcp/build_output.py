@@ -196,7 +196,7 @@ def _results_dir(url: str) -> Path | None:
 def _read_test_report(report: Path) -> list[FailedTest]:
     """Read the failed tests from one JUnit XML file."""
     failed: list[FailedTest] = []
-    for case in ET.parse(report).getroot().iter("testcase"):
+    for case in ET.parse(report).iter("testcase"):
         problem = case.find("failure")
         if problem is None:
             problem = case.find("error")

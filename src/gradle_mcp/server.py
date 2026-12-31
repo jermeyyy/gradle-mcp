@@ -20,13 +20,12 @@ from pydantic import BaseModel
 from gradle_mcp import gradle as gradle_module
 from gradle_mcp.build_output import shorten
 from gradle_mcp.dashboard import DaemonMonitor, DashboardServer, log_store
-
-# Re-export error models for external use
-from gradle_mcp.gradle import (  # noqa: F401
-    CompilationError,
+from gradle_mcp.gradle import (
+    CompilationError,  # noqa: F401  (re-exported for external use)
     ErrorInfo,
-    FailedTask,
+    FailedTask,  # noqa: F401  (re-exported for external use)
     GradleWrapper,
+    TaskWithDescription,
     stop_running_builds,
 )
 from gradle_mcp.safety import redact_command
@@ -391,10 +390,11 @@ async def list_project_tasks(
                 tasks = [
                     TaskWithDescriptionInfo(name=t.name, description=t.description)
                     for t in grouped.tasks
+                    if isinstance(t, TaskWithDescription)
                 ]
             else:
                 # Tasks are already strings
-                tasks = grouped.tasks
+                tasks = [t for t in grouped.tasks if isinstance(t, str)]
 
             result.append(GroupedTasksInfo(group=grouped.group, tasks=tasks))
 

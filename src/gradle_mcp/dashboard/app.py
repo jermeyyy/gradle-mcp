@@ -74,7 +74,7 @@ def emit_builds_changed() -> None:
         builds = log_store.get_active_builds()
 
         # Emit from a background thread to ensure it works from async context
-        def do_emit():
+        def do_emit() -> None:
             if _socketio:
                 _socketio.emit("builds_update", builds, namespace="/")
 
@@ -87,10 +87,10 @@ def emit_daemons_changed() -> None:
         # Schedule a delayed refresh to allow daemon status to update
         import time
 
-        def delayed_emit():
+        def delayed_emit() -> None:
             time.sleep(0.5)  # Small delay to let gradle daemon status update
             if _socketio and _app:
-                monitor: DaemonMonitor = _app.config.get("daemon_monitor")
+                monitor: DaemonMonitor | None = _app.config.get("daemon_monitor")
                 if monitor:
                     _socketio.emit(*daemons_event(monitor, fresh=True), namespace="/")
 

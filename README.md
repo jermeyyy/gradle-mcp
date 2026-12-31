@@ -469,11 +469,13 @@ The tests in `tests/test_real_gradle.py` run real builds and are skipped if `gra
 black src/
 
 # Lint code
-ruff check src/
+ruff check .
 
 # Type checking
 mypy src/
 ```
+
+GitHub Actions runs `ruff check .` and `mypy src/` on each pull request.
 
 ### Project Structure
 
