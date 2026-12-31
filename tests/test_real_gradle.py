@@ -16,6 +16,10 @@ pytestmark = pytest.mark.skipif(GRADLE is None, reason="needs gradle on the PATH
 BUILD_SCRIPT = """
 tasks.register("hello") { doLast { println "hello result 42" } }
 tasks.register("sign") { doLast { throw new GradleException("Keystore not found") } }
+tasks.register("mode") {
+    def offline = gradle.startParameter.offline
+    doLast { println "offline is $offline" }
+}
 tasks.register("slow-task") {
     def ticks = file("ticks")
     doLast { 600.times { ticks << "x"; Thread.sleep(100) } }
@@ -57,6 +61,12 @@ async def test_failure_returns_the_reason(project: Path):
     assert [(t.name, t.reason) for t in result["error"].failed_tasks] == [
         (":sign", "Keystore not found")
     ]
+
+
+async def test_offline_reaches_gradle(project: Path):
+    result = await GradleWrapper(str(project)).run_task("mode", ["--offline"])
+    assert result["success"], result
+    assert "offline is true" in result["output"]
 
 
 async def test_task_names_with_a_dash_are_listed(project: Path):

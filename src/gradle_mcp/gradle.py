@@ -416,6 +416,7 @@ class GradleWrapper:
         "--continue",
         "--dry-run",
         "-m",
+        "--offline",
         "--refresh-dependencies",
         "--rerun-tasks",
         "--profile",

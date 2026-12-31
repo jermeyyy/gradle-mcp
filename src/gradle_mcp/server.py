@@ -40,6 +40,7 @@ Use these tools instead of running `./gradlew` or `gradle` commands directly in 
 - Always use `clean` tool for cleaning operations, never `run_task` with clean tasks
 - Use qualified task names (e.g., ':app:build') when targeting specific subprojects
 - Pass '--info' or '--debug' in args for verbose output when troubleshooting
+- Pass '--offline' in args to build with cached dependencies only, when downloads fail or aren't wanted
 - `run_task` and `clean` report progress while they run. Long silent stretches are normal
 - Clients that support MCP background tasks can run `run_task` and `clean` in the background
 - When a build fails, follow the `fix-gradle-build` skill (`skill://fix-gradle-build/SKILL.md`)
