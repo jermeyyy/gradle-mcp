@@ -333,6 +333,9 @@ run_task(task=":app:test", args=["-x", "integrationTest"])
 # Pass a project property
 run_task(task=":app:assemble", args=["-Pflavor=paid"])
 
+# Use cached dependencies only, without downloading any
+run_task(task=":app:build", args=["--offline"])
+
 # Run multiple tasks
 run_task(task=[":core:build", ":app:assemble"])
 

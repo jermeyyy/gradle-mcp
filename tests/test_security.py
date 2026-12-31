@@ -23,6 +23,7 @@ class TestArgumentValidation:
             ['--continue'],
             ['--dry-run'],
             ['--refresh-dependencies'],
+            ['--offline'],
             ['--no-build-cache'],
             ['--scan'],
         ]
