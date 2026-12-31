@@ -125,8 +125,9 @@ async def test_failed_build_returns_structured_error(project: Path):
 
 async def test_blocked_requests_say_what_to_do(project: Path):
     async with Client(mcp) as client:
-        with pytest.raises(ToolError, match="use the clean tool"):
-            await client.call_tool("run_task", {"task": "clean"})
+        for task in ("clean", ":app:cleanTest", ["build", ":app:cleanTest"]):
+            with pytest.raises(ToolError, match="use the clean tool"):
+                await client.call_tool("run_task", {"task": task})
         with pytest.raises(ToolError, match="not allowed"):
             await client.call_tool("run_task", {"task": "build", "args": ["--init-script", "x"]})
 
