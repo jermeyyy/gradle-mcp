@@ -17,14 +17,19 @@ from fastmcp_tasks import TasksExtension
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
+from gradle_mcp import gradle as gradle_module
 from gradle_mcp.build_output import shorten
 from gradle_mcp.dashboard import DaemonMonitor, DashboardServer, log_store
-from gradle_mcp import gradle as gradle_module
-from gradle_mcp.gradle import GradleWrapper, stop_running_builds
-from gradle_mcp.safety import redact_command
 
 # Re-export error models for external use
-from gradle_mcp.gradle import CompilationError, FailedTask, ErrorInfo  # noqa: F401
+from gradle_mcp.gradle import (  # noqa: F401
+    CompilationError,
+    ErrorInfo,
+    FailedTask,
+    GradleWrapper,
+    stop_running_builds,
+)
+from gradle_mcp.safety import redact_command
 
 # MCP Server instructions for AI agents
 MCP_INSTRUCTIONS = """

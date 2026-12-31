@@ -37,12 +37,13 @@ from gradle_mcp.safety import (
 
 if TYPE_CHECKING:
     from fastmcp import Context
+
     from gradle_mcp.dashboard.daemon_monitor import DaemonMonitor
 
 # Import log_store at runtime (not just type checking) for actual logging
 try:
-    from gradle_mcp.dashboard import log_store as _log_store
     from gradle_mcp.dashboard import emit_daemons_changed as _emit_daemons_changed
+    from gradle_mcp.dashboard import log_store as _log_store
 except ImportError:
     _log_store = None
     _emit_daemons_changed = None
@@ -325,7 +326,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
         Log level: 'ERROR', 'WARN', 'INFO', or 'DEBUG'.
     """
     msg_stripped = message.strip()
-    
+
     # Empty lines are just INFO
     if not msg_stripped:
         return "INFO"
@@ -339,7 +340,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
     # Gradle failure sections
     if msg_stripped.startswith("FAILURE:") or msg_stripped.startswith("* What went wrong:"):
         return "ERROR"
-    
+
     # Build result lines
     if "BUILD FAILED" in msg_stripped:
         return "ERROR"
@@ -349,7 +350,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
     # Compilation/execution errors (e.g., "e: file.kt:10:5 error message")
     if msg_stripped.startswith("e:") or msg_stripped.startswith("E:"):
         return "ERROR"
-    
+
     # Warnings (e.g., "w: file.kt:10:5 warning message")
     if msg_stripped.startswith("w:") or msg_stripped.startswith("W:"):
         return "WARN"
@@ -358,7 +359,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
     msg_lower = msg_stripped.lower()
     if "deprecated" in msg_lower or "deprecation" in msg_lower:
         return "WARN"
-    
+
     # Explicit error/warning markers from various tools
     if ": error:" in msg_lower or ": error " in msg_lower:
         return "ERROR"
@@ -1370,7 +1371,7 @@ class GradleWrapper:
                 pass
         elif platform.system() == "Linux":
             try:
-                with open(f"/proc/{pid}/cmdline", "r") as f:
+                with open(f"/proc/{pid}/cmdline") as f:
                     cmdline = f.read()
                     jvm_args = self._parse_jvm_args(cmdline)
             except (FileNotFoundError, PermissionError, OSError):

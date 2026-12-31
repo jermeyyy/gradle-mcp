@@ -10,9 +10,8 @@ from urllib.parse import urlsplit
 from flask import Flask, jsonify, render_template, request
 from flask_socketio import SocketIO, emit, join_room
 
-from .daemon_monitor import DaemonMonitor, DaemonStatusError
 from . import log_store
-
+from .daemon_monitor import DaemonMonitor, DaemonStatusError
 
 # How often the daemon list is refreshed while a page is open
 REFRESH_SECONDS = 15.0
@@ -73,12 +72,12 @@ def emit_builds_changed() -> None:
     if _socketio:
         # Get builds immediately to capture current state
         builds = log_store.get_active_builds()
-        
+
         # Emit from a background thread to ensure it works from async context
         def do_emit():
             if _socketio:
                 _socketio.emit("builds_update", builds, namespace="/")
-        
+
         threading.Thread(target=do_emit, daemon=True).start()
 
 
@@ -87,14 +86,14 @@ def emit_daemons_changed() -> None:
     if _socketio and _app and _app.config["clients"]:
         # Schedule a delayed refresh to allow daemon status to update
         import time
-        
+
         def delayed_emit():
             time.sleep(0.5)  # Small delay to let gradle daemon status update
             if _socketio and _app:
                 monitor: DaemonMonitor = _app.config.get("daemon_monitor")
                 if monitor:
                     _socketio.emit(*daemons_event(monitor, fresh=True), namespace="/")
-        
+
         # Run in a separate thread to not block
         import threading
         threading.Thread(target=delayed_emit, daemon=True).start()
@@ -147,7 +146,7 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
 
     # Initialize SocketIO with threading mode - important for background emits
     socketio = SocketIO(
-        app, 
+        app,
         async_mode="threading",
         # No cors_allowed_origins, so only the dashboard's own pages can connect
         logger=False,
@@ -269,7 +268,7 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         # Get Gradle configuration (including runtime JVM args for this daemon)
         from gradle_mcp.gradle import GradleWrapper
         wrapper = GradleWrapper(str(monitor.project_root))
-        
+
         try:
             config = wrapper.get_daemon_specific_config(pid)
         except Exception:
