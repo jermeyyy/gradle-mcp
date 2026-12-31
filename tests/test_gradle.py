@@ -53,6 +53,20 @@ class TestGradleWrapper:
         assert wrapper._is_cleaning_task("CLEAN") is True
         assert wrapper._is_cleaning_task("CLEANBUILD") is True
 
+    @pytest.mark.parametrize(
+        "task", [":cleanTest", ":app:clean", ":app:cleanTest", "app:cleanTest", ":a:b:CLEANJar"]
+    )
+    def test_cleaning_task_in_any_project(self, task: str):
+        """Test that a project path does not hide a cleaning task."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        assert wrapper._is_cleaning_task(task) is True
+
+    @pytest.mark.parametrize("task", [":app:build", "clean-api:build", ":cleaner:test"])
+    def test_project_name_does_not_make_a_cleaning_task(self, task: str):
+        """Test that only the task name counts, not the projects before it."""
+        wrapper = GradleWrapper.__new__(GradleWrapper)
+        assert wrapper._is_cleaning_task(task) is False
+
 
 class TestGradleWrapperEnvConfig:
     """Test suite for environment configuration."""

@@ -576,12 +576,13 @@ class GradleWrapper:
         """Check if a task is a cleaning task.
 
         Args:
-            task: Task name to check.
+            task: Task name or path to check, e.g. 'cleanTest' or ':app:cleanTest'.
 
         Returns:
             True if the task is a cleaning task, False otherwise.
         """
-        task_lower = task.lower()
+        # Only the last part of a path is the task, the rest are projects
+        task_lower = task.rsplit(":", 1)[-1].lower()
         for pattern in self.CLEANING_TASK_PATTERNS:
             if re.match(pattern, task_lower):
                 return True
