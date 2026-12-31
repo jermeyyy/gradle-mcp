@@ -14,6 +14,11 @@ GRADLE = shutil.which("gradle")
 pytestmark = pytest.mark.skipif(GRADLE is None, reason="needs gradle on the PATH")
 
 BUILD_SCRIPT = """
+plugins { id "base" }
+tasks.register("cleanCache") { doLast { println "cache deleted" } }
+tasks.register("myClean") { doLast { println "mine deleted" } }
+tasks.register("copyThings") { doLast { println "things copied" } }
+if (providers.gradleProperty("extra").present) tasks.register("clear") { }
 tasks.register("hello") { doLast { println "hello result 42" } }
 tasks.register("sign") { doLast { throw new GradleException("Keystore not found") } }
 tasks.register("mode") {
@@ -67,6 +72,31 @@ async def test_offline_reaches_gradle(project: Path):
     result = await GradleWrapper(str(project)).run_task("mode", ["--offline"])
     assert result["success"], result
     assert "offline is true" in result["output"]
+
+
+@pytest.mark.parametrize("task", ["cle", ":cl", "cC", "mC"])
+async def test_short_name_of_a_cleaning_task_is_refused(project: Path, task: str):
+    kept = project / "build" / "kept"
+    kept.parent.mkdir(exist_ok=True)
+    kept.touch()
+    with pytest.raises(ValueError, match=f"'{task}' is a cleaning task .* use the clean tool"):
+        await GradleWrapper(str(project)).run_task(["hello", task])
+    assert kept.exists()
+
+
+async def test_other_short_names_still_work(project: Path):
+    # 'cT' could be short for a cleanThings, but this build only has copyThings
+    result = await GradleWrapper(str(project)).run_task(["cT", "hell"])
+    assert result["success"], result
+    assert "things copied" in result["output"]
+    assert "hello result 42" in result["output"]
+
+
+async def test_short_name_is_looked_up_with_the_same_properties(project: Path):
+    # With the property, 'cle' is ambiguous: clean or clear
+    result = await GradleWrapper(str(project)).run_task("cle", ["-Pextra=1"])
+    assert not result["success"]
+    assert "ambiguous" in str(result["error"])
 
 
 async def test_task_names_with_a_dash_are_listed(project: Path):
