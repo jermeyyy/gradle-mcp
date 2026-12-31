@@ -292,6 +292,18 @@
             overflow-wrap: anywhere;
         }
 
+        /* Shown on every page while there is no live connection */
+        .connection-lost {
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            padding: 10px 20px;
+            background-color: #5a1d1d;
+            border-bottom: 1px solid var(--accent-red);
+            color: #ffffff;
+            text-align: center;
+        }
+
         /* Utilities */
         .text-muted {
             color: var(--text-muted);
@@ -454,10 +466,40 @@
 
         {% block extra_styles %}{% endblock %}
     </style>
-    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <script src="{{ url_for('static', filename='socket.io/socket.io.min.js') }}"></script>
 </head>
 <body>
+    <div role="alert"><div id="connection-lost" class="connection-lost" hidden></div></div>
+
     {% block content %}{% endblock %}
+
+    <script>
+        function showConnectionLost(message) {
+            const banner = document.getElementById('connection-lost');
+            // Set only once, so that screen readers don't repeat it after each failed retry
+            if (banner.hidden) {
+                banner.textContent = message;
+                banner.hidden = false;
+            }
+        }
+
+        if (!window.io) {
+            showConnectionLost('Could not load live updates. Reload the page to try again.');
+        }
+
+        // The page's connection to the dashboard, used by the scripts of all pages
+        const socket = io();
+
+        const showDisconnected = () => showConnectionLost(
+            'No connection to the Gradle MCP server, so this page may be out of date. ' +
+            'Trying to reconnect. If this message stays, check that the server is still running.'
+        );
+        socket.on('disconnect', showDisconnected);
+        socket.on('connect_error', showDisconnected);
+        socket.on('connect', () => {
+            document.getElementById('connection-lost').hidden = true;
+        });
+    </script>
 
     {% block scripts %}{% endblock %}
 </body>

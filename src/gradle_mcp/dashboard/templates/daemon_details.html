@@ -307,9 +307,6 @@
     let currentDaemonData = null;
     let currentConfigData = null;
 
-    // Socket.IO connection
-    const socket = io();
-
     // Connection status
     socket.on('connect', () => {
         updateStatus('Connected', 'icon-check');

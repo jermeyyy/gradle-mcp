@@ -2,6 +2,7 @@
 
 import os
 import pytest
+import re
 import socket
 import subprocess
 import time
@@ -210,6 +211,19 @@ class TestFlaskApp:
             data = response.get_json()
             # Should return a list (may be empty if no daemons running)
             assert isinstance(data, list)
+
+    @pytest.mark.parametrize("url", ["/", "/logs/gradle", "/daemon/1"])
+    def test_pages_work_without_internet(self, url):
+        """A page loads its scripts, styles and images from the dashboard only."""
+        app, _ = create_app(DaemonMonitor(Path(".")))
+        with app.test_client() as client:
+            page = client.get(url).get_data(as_text=True)
+            tags = re.findall(r"<(?:script|link|img)\b[^>]*", page)
+            files = [f for tag in tags for f in re.findall(r"""(?:src|href)=["']([^"']+)""", tag)]
+            assert any("socket.io" in file for file in files)
+            for file in files:
+                assert re.match(r"/(?!/)", file), f"{file} is on another server"
+                assert client.get(file).status_code == 200, file
 
     def test_api_sessions_endpoint(self):
         """Test the /api/sessions endpoint."""
