@@ -231,7 +231,7 @@ Execute one or more Gradle tasks.
 - `omitted_lines: int` — Lines cut from the middle of `output`
 - `build_id: str | None` — Pass to `get_build_log` for the full output
 
-> ⚠️ **Note:** Cleaning tasks are blocked — use the `clean` tool instead.
+> ⚠️ **Note:** Cleaning tasks are blocked, also under shortened names such as `cle` — use the `clean` tool instead.
 
 ---
 

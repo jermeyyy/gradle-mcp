@@ -67,6 +67,30 @@ class TestGradleWrapper:
         wrapper = GradleWrapper.__new__(GradleWrapper)
         assert wrapper._is_cleaning_task(task) is False
 
+    @pytest.mark.parametrize(
+        "task",
+        ["c", ":app:cle", "CLE", "cT", "clT", "cle-t", "clea2", "mC", "myCle", "MYCL", "my-cl"],
+    )
+    def test_may_be_short_for_a_cleaning_task(self, task: str):
+        """Test that names Gradle could expand to a cleaning task are looked up."""
+        assert GradleWrapper._may_be_short_for_cleaning(task) is True
+
+    @pytest.mark.parametrize(
+        "task", ["build", ":cle:build", "compileJava", "check", "classes", "clear", "doc", "sync"]
+    )
+    def test_ordinary_names_are_not_looked_up(self, task: str):
+        """Test that ordinary names don't cost an extra Gradle call."""
+        assert GradleWrapper._may_be_short_for_cleaning(task) is False
+
+    async def test_short_name_is_refused_if_the_lookup_fails(self, tmp_path: Path):
+        """Test that a name that could mean clean is not run on a guess."""
+        wrapper = tmp_path / "gradlew"
+        wrapper.write_text("#!/bin/sh\necho x >> calls\necho 'Could not compile' >&2\nexit 1\n")
+        wrapper.chmod(0o755)
+        with pytest.raises(ValueError, match="full task name"):
+            await GradleWrapper(str(tmp_path)).run_task("cle")
+        assert (tmp_path / "calls").read_text() == "x\n"
+
 
 class TestGradleWrapperEnvConfig:
     """Test suite for environment configuration."""

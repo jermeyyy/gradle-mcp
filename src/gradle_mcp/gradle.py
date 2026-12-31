@@ -386,6 +386,14 @@ class GradleWrapper:
         r"^cleanTest.*",
     ]
 
+    # Gradle accepts shortened task names, such as 'cle' for 'clean' or 'cC' for 'cleanCache'.
+    # This matches names whose first or last word is the start of "clean". A name that leaves the
+    # word out, such as 'my' for 'myClean', isn't matched: that would need a lookup for every task.
+    SHORT_CLEANING_NAME = re.compile(
+        r"^[cC]([lL]([eE][aA]?)?)?(?![a-z])"
+        r"|(C|(?<![a-zA-Z])c)([lL]([eE][aA]?)?)?$"
+    )
+
     # Allow-list of safe Gradle arguments that can be passed to run_task
     # These are carefully selected to avoid command injection vulnerabilities
     SAFE_GRADLE_ARGS = {
@@ -587,6 +595,47 @@ class GradleWrapper:
             if re.match(pattern, task_lower):
                 return True
         return False
+
+    @classmethod
+    def _may_be_short_for_cleaning(cls, task: str) -> bool:
+        """Check if Gradle could expand a task name to a cleaning task, such as 'cle' to 'clean'."""
+        return cls.SHORT_CLEANING_NAME.search(task.rsplit(":", 1)[-1]) is not None
+
+    async def _find_task_paths(self, task: str, args: list[str], timeout: float) -> list[str]:
+        """Ask Gradle which tasks a name stands for, without running them.
+
+        Args:
+            task: Task name or path, possibly shortened.
+            args: Validated arguments of the build. Those that can change the answer are used here.
+            timeout: Timeout in seconds.
+
+        Returns:
+            Full task paths. Empty if Gradle would refuse the name as unknown or ambiguous.
+
+        Raises:
+            ValueError: If Gradle can't tell, for example because a build script is broken.
+            RuntimeError: If the command times out.
+        """
+        cmd = ["help", "--task", task, "-q", "--console=plain"]
+        for i, arg in enumerate(args):
+            prop = split_property_flag(arg)
+            if prop is not None:
+                cmd += args[i : i + 2] if prop[1] is None else [arg]
+            elif arg in {"--offline", "--no-daemon"}:
+                cmd.append(arg)
+
+        code, stdout, stderr = await self._run_command(cmd, timeout)
+        if code == 0:
+            # Gradle 9 adds where the task comes from: ":app:clean (registered by plugin ...)"
+            paths = re.findall(r"^\s+(:.+?)(?: \(.*\))?\s*$", stdout, re.MULTILINE)
+            if paths:
+                return paths
+        elif re.search(r"(task|project) '[^']*' (is ambiguous|not found) in ", stderr, re.I):
+            return []
+        raise ValueError(
+            f"Could not check whether '{task}' is short for a cleaning task. "
+            "Please use the full task name."
+        )
 
     def _validate_gradle_args(self, args: list[str], tasks: list[str] | None = None) -> None:
         """Validate that all provided Gradle arguments are safe.
@@ -925,23 +974,33 @@ class GradleWrapper:
             build printed, condensed), 'omitted_lines' (int) and 'build_id' (str, names the full log).
 
         Raises:
-            ValueError: If any task is a cleaning task.
+            ValueError: If any task is a cleaning task, or short for one.
+            RuntimeError: If looking up a shortened name times out.
         """
         # Normalize to list
         task_list = tasks if isinstance(tasks, list) else [tasks]
 
         # Check all tasks for option injection and cleaning patterns
+        def refuse_cleaning(task: str) -> ValueError:
+            return ValueError(
+                f"Task '{task}' is a cleaning task and cannot be run via run_task. "
+                "Please use the clean tool instead."
+            )
+
         for task in task_list:
             validate_task_name(task)
             if self._is_cleaning_task(task):
-                raise ValueError(
-                    f"Task '{task}' is a cleaning task and cannot be run via run_task. "
-                    "Please use the clean tool instead."
-                )
+                raise refuse_cleaning(task)
 
         # Validate arguments to prevent command injection
         if args:
             self._validate_gradle_args(args, task_list)
+
+        # What a shortened name stands for depends on the build, so only Gradle can tell
+        for task in filter(self._may_be_short_for_cleaning, task_list):
+            paths = await self._find_task_paths(task, args or [], timeout or QUERY_TIMEOUT_SECONDS)
+            if any(self._is_cleaning_task(path) for path in paths):
+                raise refuse_cleaning(task)
 
         # Build command with all tasks - daemon is enabled by default in Gradle
         # Use --console=plain for clean, parseable output without ANSI codes
