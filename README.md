@@ -52,7 +52,7 @@ The Gradle MCP Server includes a powerful web dashboard for real-time build moni
 </p>
 
 The main dashboard provides:
-- **Daemon Status** — Real-time view of running Gradle daemons with PID, status, and memory usage
+- **Daemon Status** — Real-time view of running Gradle daemons with PID, status, and memory usage, or the reason when Gradle can't be asked
 - **Active Builds** — Live tracking of currently executing tasks
 - **Quick Actions** — One-click daemon management (stop all, refresh status)
 - **Auto-Refresh** — WebSocket-powered updates without manual refresh

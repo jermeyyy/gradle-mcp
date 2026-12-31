@@ -279,6 +279,7 @@
 </header>
 
 <div class="container">
+    <div id="status-error"></div>
     <div id="content-area">
         <div class="card">
             <div class="card-body">
@@ -302,6 +303,7 @@
 <script>
     const DAEMON_PID = "{{ daemon_pid }}";
     let initialLoadComplete = false;
+    let statusCheckFailed = false;  // The page shows an error instead of the daemon
     let currentDaemonData = null;
     let currentConfigData = null;
 
@@ -323,6 +325,11 @@
 
     // Handle daemon updates from server
     socket.on('daemons_update', (daemons) => {
+        document.getElementById('status-error').innerHTML = '';
+        if (statusCheckFailed) {
+            loadDaemonDetails();
+            return;
+        }
         const daemon = daemons.find(d => d.pid === DAEMON_PID);
         if (daemon) {
             currentDaemonData = daemon;
@@ -332,6 +339,15 @@
         } else if (initialLoadComplete) {
             // Daemon no longer exists
             showNotFoundError();
+        }
+        updateStatus('Live', 'icon-check');
+    });
+
+    // The daemons are unknown, because asking Gradle for them failed
+    socket.on('daemons_error', ({ error }) => {
+        // Without details, loadDaemonDetails shows the error
+        if (initialLoadComplete) {
+            showStatusError(error);
         }
         updateStatus('Live', 'icon-check');
     });
@@ -451,7 +467,17 @@
             
             if (!response.ok) {
                 if (response.status === 404) {
+                    statusCheckFailed = false;
                     showNotFoundError();
+                    return;
+                }
+                if (response.status === 503) {
+                    const { error } = await response.json();
+                    statusCheckFailed = !initialLoadComplete;
+                    if (statusCheckFailed) {
+                        document.getElementById('content-area').innerHTML = '';
+                    }
+                    showStatusError(error);
                     return;
                 }
                 throw new Error(`Server returned ${response.status}`);
@@ -466,6 +492,7 @@
             renderDaemonDetails(data);
             updateStatus('Connected', 'icon-check');
             initialLoadComplete = true;
+            statusCheckFailed = false;
             
         } catch (error) {
             console.error('Failed to load daemon details:', error);
@@ -614,6 +641,22 @@
     }
 
     // ===== Error States =====
+    // Shown above the last known details, if there are any
+    function showStatusError(reason) {
+        document.getElementById('status-error').innerHTML = `
+            <div class="card">
+                <div class="card-body">
+                    <div class="error-state" role="alert">
+                        <span class="icon icon-warning"></span>
+                        <h3>Could not check the Gradle daemons</h3>
+                        <pre class="error-reason">${escapeHtml(reason)}</pre>
+                        <p class="text-small" style="margin-top: 12px;">The dashboard keeps checking and will update once Gradle answers</p>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
     function showNotFoundError() {
         const contentArea = document.getElementById('content-area');
         contentArea.innerHTML = `

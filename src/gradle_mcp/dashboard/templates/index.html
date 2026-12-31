@@ -275,6 +275,12 @@
         updateStatus('Live', 'icon-check');
     });
 
+    // The daemons are unknown, because asking Gradle for them failed
+    socket.on('daemons_error', ({ error }) => {
+        renderDaemonsError(error);
+        updateStatus('Live', 'icon-check');
+    });
+
     // Handle active builds updates from server
     socket.on('builds_update', (builds) => {
         renderActiveBuilds(builds);
@@ -390,6 +396,19 @@
         `;
 
         container.innerHTML = table;
+    }
+
+    // Show why the daemons are unknown
+    function renderDaemonsError(reason) {
+        document.getElementById('daemon-count').textContent = 'Unknown';
+        document.getElementById('daemons-container').innerHTML = `
+            <div class="empty-state" role="alert">
+                <span class="icon icon-warning icon-large"></span>
+                <p style="color: var(--accent-red);">Could not check the Gradle daemons</p>
+                <pre class="error-reason">${escapeHtml(reason)}</pre>
+                <p class="text-small mt-2" style="color: var(--text-secondary);">The dashboard keeps checking and will show the daemons once Gradle answers</p>
+            </div>
+        `;
     }
 
     // Get badge class based on daemon status

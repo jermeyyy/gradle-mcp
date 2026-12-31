@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from flask import Flask, jsonify, render_template, request
 from flask_socketio import SocketIO, emit, join_room
 
-from .daemon_monitor import DaemonMonitor
+from .daemon_monitor import DaemonMonitor, DaemonStatusError
 from . import log_store
 
 
@@ -36,6 +36,14 @@ _log_batch_scheduled = threading.Event()
 def get_socketio() -> SocketIO | None:
     """Get the global SocketIO instance."""
     return _socketio
+
+
+def daemons_event(monitor: DaemonMonitor, fresh: bool = False) -> tuple[str, Any]:
+    """Get the event that tells pages about the daemons, or why they are unknown."""
+    try:
+        return "daemons_update", [d.to_dict() for d in monitor.get_daemons(fresh=fresh)]
+    except DaemonStatusError as e:
+        return "daemons_error", {"error": str(e)}
 
 
 def schedule_log_batch() -> None:
@@ -85,8 +93,7 @@ def emit_daemons_changed() -> None:
             if _socketio and _app:
                 monitor: DaemonMonitor = _app.config.get("daemon_monitor")
                 if monitor:
-                    daemons = monitor.get_daemons(fresh=True)
-                    _socketio.emit("daemons_update", [d.to_dict() for d in daemons], namespace="/")
+                    _socketio.emit(*daemons_event(monitor, fresh=True), namespace="/")
         
         # Run in a separate thread to not block
         import threading
@@ -163,6 +170,11 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         if request.method == "POST" and origin and urlsplit(origin).netloc != request.host:
             return jsonify({"success": False, "error": "Request from another website"}), 403
         return None
+
+    @app.errorhandler(DaemonStatusError)
+    def status_check_failed(error: DaemonStatusError) -> Any:
+        """Answer API requests that need the daemons with why they are unknown."""
+        return jsonify({"error": str(error)}), 503
 
     @app.route("/")
     def index() -> str:
@@ -286,8 +298,7 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         """Handle client connection - send initial data."""
         app.config["clients"].add(request.sid)  # type: ignore[attr-defined]
         monitor: DaemonMonitor = app.config["daemon_monitor"]
-        daemons = monitor.get_daemons()
-        emit("daemons_update", [d.to_dict() for d in daemons])
+        emit(*daemons_event(monitor))
         emit("builds_update", log_store.get_active_builds())
 
     @socketio.on("disconnect")
@@ -300,8 +311,7 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     def handle_request_daemons() -> None:
         """Handle request for daemon status."""
         monitor: DaemonMonitor = app.config["daemon_monitor"]
-        daemons = monitor.get_daemons()
-        emit("daemons_update", [d.to_dict() for d in daemons])
+        emit(*daemons_event(monitor))
 
     @socketio.on("request_logs")
     def handle_request_logs() -> None:
@@ -376,7 +386,6 @@ class DashboardServer:
         def refresh_daemon_status() -> None:
             """Periodically refresh daemon status and push to clients."""
             import time
-            last_daemons: list[tuple[str, str]] = []
             while self._running:
                 time.sleep(REFRESH_SECONDS)
                 if not self._running:
@@ -384,14 +393,9 @@ class DashboardServer:
                 if not self.app.config["clients"]:
                     continue
                 try:
-                    daemons = self.daemon_monitor.get_daemons()
-                    # Only emit if changed
-                    current = [(d.pid, d.status) for d in daemons]
-                    if current != last_daemons:
-                        last_daemons = current
-                        self.socketio.emit(
-                            "daemons_update", [d.to_dict() for d in daemons], namespace="/"
-                        )
+                    # Sent even if nothing changed since the last refresh, because a page may
+                    # have got something else in between, such as an error
+                    self.socketio.emit(*daemons_event(self.daemon_monitor), namespace="/")
                 except Exception:
                     pass
 

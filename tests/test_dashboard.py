@@ -16,6 +16,7 @@ from gradle_mcp.dashboard import (
     DashboardServer,
     log_store,
 )
+from gradle_mcp.dashboard import app as dashboard_app, daemon_monitor
 from gradle_mcp.dashboard.app import LOG_BATCH_SECONDS, create_app, find_available_port
 
 
@@ -201,6 +202,7 @@ class TestFlaskApp:
     def test_api_daemons_endpoint(self):
         """Test the /api/daemons endpoint."""
         monitor = DaemonMonitor(Path("."))
+        monitor.get_daemons = lambda fresh=False: []
         app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/daemons")
@@ -343,6 +345,7 @@ class TestFlaskApp:
     def test_api_daemon_details_not_found(self):
         """Test 404 when daemon doesn't exist."""
         monitor = DaemonMonitor(Path("."))
+        monitor.get_daemons = lambda fresh=False: []
         app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/daemons/99999/details")
@@ -442,5 +445,93 @@ class TestDaemonTracking:
         try:
             time.sleep(0.2)
             assert server._refresh_thread.is_alive()
+        finally:
+            server.stop()
+
+
+class TestFailedStatusCheck:
+    """A failed `gradlew --status` is reported with its reason, not as "no daemons"."""
+
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("GRADLE_WRAPPER", raising=False)
+        return tmp_path
+
+    @staticmethod
+    def write_wrapper(project: Path, script: str) -> None:
+        wrapper = project / "gradlew"
+        wrapper.write_text(f"#!/bin/sh\n{script}\n")
+        wrapper.chmod(0o755)
+
+    @staticmethod
+    def received(page) -> list[tuple]:
+        """Daemon events a page got, as (name, payload)."""
+        events = page.get_received()
+        return [(e["name"], e["args"][0]) for e in events if e["name"].startswith("daemons_")]
+
+    @pytest.mark.parametrize(
+        "script, reason",
+        [
+            (None, "Gradle wrapper not found"),
+            ("echo 'JAVA_HOME is not set' >&2; exit 1", "JAVA_HOME is not set"),
+            ("echo 'no java here'; exit 1", "no java here"),
+            ("exit 3", "exit code 3"),
+            ("exec sleep 20", "did not answer within 0.5 seconds"),
+        ],
+    )
+    def test_reason_reaches_the_page_and_the_api(self, project, monkeypatch, script, reason):
+        monkeypatch.setattr(daemon_monitor, "STATUS_TIMEOUT_SECONDS", 0.5)
+        if script:
+            self.write_wrapper(project, script)
+        app, socketio = create_app(DaemonMonitor(project))
+
+        [(name, payload)] = self.received(socketio.test_client(app))
+        assert name == "daemons_error"
+        assert reason in payload["error"]
+        with app.test_client() as client:
+            for url in ("/api/daemons", "/api/daemons/1/details"):
+                response = client.get(url)
+                assert response.status_code == 503
+                assert reason in response.get_json()["error"]
+
+    def test_failure_is_shared_for_a_moment(self, project):
+        self.write_wrapper(project, "echo x >> calls; exit 1")
+        monitor = DaemonMonitor(project)
+        for _ in range(2):
+            with pytest.raises(daemon_monitor.DaemonStatusError):
+                monitor.get_daemons()
+        assert (project / "calls").read_text().count("x") == 1
+
+    async def test_stopping_one_daemon_says_why_it_failed(self, project):
+        self.write_wrapper(project, "echo 'JAVA_HOME is not set' >&2; exit 1")
+        result = await DaemonMonitor(project).stop_daemon("123")
+        assert not result["success"]
+        assert "JAVA_HOME is not set" in result["error"]
+
+    def test_open_page_sees_failure_and_recovery(self, project, monkeypatch):
+        """Refreshes reach a page even when only its own first check had failed."""
+        monkeypatch.setattr(dashboard_app, "REFRESH_SECONDS", 0.1)
+        monkeypatch.setattr(daemon_monitor, "STATUS_CACHE_SECONDS", 0.0)
+        ok = "echo ' 42 IDLE 8.14'"
+        self.write_wrapper(project, ok)
+        server = DashboardServer(DaemonMonitor(project))
+        server.start()
+        try:
+            page = server.socketio.test_client(server.app)
+
+            def wait_for(name: str) -> None:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if any(event == name for event, _ in self.received(page)):
+                        return
+                    time.sleep(0.02)
+                pytest.fail(f"No {name} event")
+
+            wait_for("daemons_update")
+            wait_for("daemons_update")  # Sent again although nothing changed
+            self.write_wrapper(project, "exit 1")
+            wait_for("daemons_error")
+            self.write_wrapper(project, ok)
+            wait_for("daemons_update")
         finally:
             server.stop()
