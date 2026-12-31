@@ -17,6 +17,11 @@ from gradle_mcp.daemons import parse_daemon_status
 
 # `gradlew --status` starts a JVM, so callers within this time share one answer
 STATUS_CACHE_SECONDS = 2.0
+STATUS_TIMEOUT_SECONDS = 30.0
+
+
+class DaemonStatusError(Exception):
+    """Gradle's daemons are unknown, because asking for them failed. The message says why."""
 
 
 @dataclass
@@ -79,6 +84,7 @@ class DaemonMonitor:
         self._lock = Lock()
         self._status_lock = Lock()
         self._status: list[DaemonInfo] = []
+        self._status_error: str | None = None
         self._status_time: float | None = None
 
     def _find_wrapper_script(self) -> Path:
@@ -106,17 +112,30 @@ class DaemonMonitor:
 
         Returns:
             List of DaemonInfo objects describing running daemons.
+
+        Raises:
+            DaemonStatusError: If the daemons are unknown, because the status check failed.
         """
         with self._status_lock:
             now = time.monotonic()
             expired = self._status_time is None or now - self._status_time > STATUS_CACHE_SECONDS
             if fresh or expired:
-                self._status = self._read_daemons()
+                try:
+                    self._status = self._read_daemons()
+                    self._status_error = None
+                except DaemonStatusError as e:
+                    self._status_error = str(e)
                 self._status_time = time.monotonic()
+            if self._status_error is not None:
+                raise DaemonStatusError(self._status_error)
             return list(self._status)
 
     def _read_daemons(self) -> list[DaemonInfo]:
-        """Parse the output of `gradlew --status`."""
+        """Ask Gradle for its daemons with `gradlew --status`.
+
+        Raises:
+            DaemonStatusError: If Gradle can't be asked or reports a failure.
+        """
         try:
             wrapper_script = self._find_wrapper_script()
             result = subprocess.run(
@@ -125,27 +144,32 @@ class DaemonMonitor:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=STATUS_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise DaemonStatusError(
+                f"gradlew --status did not answer within {STATUS_TIMEOUT_SECONDS:g} seconds"
+            ) from e
+        except Exception as e:
+            raise DaemonStatusError(str(e) or type(e).__name__) from e
+
+        if result.returncode != 0:
+            raise DaemonStatusError(
+                result.stderr.strip()
+                or result.stdout.strip()
+                or f"gradlew --status failed with exit code {result.returncode}"
             )
 
-            daemons = [
-                DaemonInfo(
-                    pid=d.pid,
-                    status=d.status,
-                    gradle_version=d.gradle_version,
-                    last_activity=datetime.now(),
-                )
-                for d in parse_daemon_status(result.stdout)
-                if d.is_running
-            ]
-            return daemons
-
-        except FileNotFoundError:
-            return []
-        except subprocess.TimeoutExpired:
-            return []
-        except Exception:
-            return []
+        return [
+            DaemonInfo(
+                pid=d.pid,
+                status=d.status,
+                gradle_version=d.gradle_version,
+                last_activity=datetime.now(),
+            )
+            for d in parse_daemon_status(result.stdout)
+            if d.is_running
+        ]
 
     def add_log(
         self,

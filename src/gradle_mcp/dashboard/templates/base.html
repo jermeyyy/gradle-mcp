@@ -274,6 +274,24 @@
             margin-bottom: 15px;
         }
 
+        /* Why something failed, as reported by Gradle */
+        .error-reason {
+            max-width: 800px;
+            max-height: 200px;
+            margin: 12px auto 0;
+            padding: 10px 14px;
+            overflow: auto;
+            background-color: var(--bg-tertiary);
+            border-left: 3px solid var(--accent-red);
+            border-radius: 4px;
+            color: var(--text-primary);
+            font-family: 'SF Mono', 'Monaco', 'Inconsolata', 'Fira Code', monospace;
+            font-size: 0.8rem;
+            text-align: left;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
         /* Utilities */
         .text-muted {
             color: var(--text-muted);
