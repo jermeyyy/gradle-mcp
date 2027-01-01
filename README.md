@@ -32,11 +32,11 @@
 - **Live Progress Tracking** — Visual progress updates during task execution
 - **Web Dashboard** — Browser-based monitoring with WebSocket updates
 - **Daemon Management** — Monitor and control Gradle daemon processes
-- **Build Logs** — Searchable, real-time build log viewer
+- **Build Logs** — Real-time log viewer in the dashboard, and a `get_build_log` tool that lets agents search a build's output
 
 ### 🔧 Configuration & Diagnostics
 - **Config Inspection** — View JVM args, daemon settings, and Gradle version
-- **Memory Monitoring** — Track daemon memory usage and health
+- **Memory Monitoring** — Agents can check each daemon's memory usage with the `daemon_status` tool (not available on Windows)
 - **Structured Error Output** — LLM-friendly error responses with deduplicated compilation errors and task failure summaries
 
 ---
@@ -52,9 +52,9 @@ The Gradle MCP Server includes a powerful web dashboard for real-time build moni
 </p>
 
 The main dashboard provides:
-- **Daemon Status** — Real-time view of running Gradle daemons with PID, status, and memory usage, or the reason when Gradle can't be asked
+- **Daemon Status** — Real-time view of running Gradle daemons with PID, status, and Gradle version, or the reason when Gradle can't be asked
 - **Active Builds** — Live tracking of currently executing tasks
-- **Quick Actions** — One-click daemon management (stop all, refresh status)
+- **Quick Actions** — Stop one daemon or all of them
 - **Auto-Refresh** — WebSocket-powered updates without manual refresh
 
 ### Build Logs Viewer
@@ -65,9 +65,8 @@ The main dashboard provides:
 
 The logs viewer offers:
 - **Real-Time Streaming** — Watch build output as it happens
-- **Log Filtering** — Search and filter through build history
 - **Clear Logs** — One-click log clearing for fresh sessions
-- **Persistent History** — Logs persist across page refreshes during a session
+- **Recent History** — The newest 500 log entries stay available across page refreshes while the server runs
 
 ---
 
