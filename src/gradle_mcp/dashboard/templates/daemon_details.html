@@ -349,7 +349,7 @@
         updateStatus('Live', 'icon-check');
     });
 
-    // Handle active builds updates from server
+    // Handle updates of the running and recent builds from server
     socket.on('builds_update', (builds) => {
         if (initialLoadComplete) {
             updateBuildsSection(builds);
@@ -424,13 +424,6 @@
     }
 
     // ===== Utility Functions =====
-    function escapeHtml(text) {
-        if (!text) return '';
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    }
-
     function formatTime(isoString) {
         if (!isoString) return '—';
         try {
@@ -505,11 +498,11 @@
 
     // ===== Rendering =====
     function renderDaemonDetails(data) {
-        const { daemon, config, active_builds } = data;
+        const { daemon, config, builds } = data;
         const contentArea = document.getElementById('content-area');
         
         const safeConfig = config || {};
-        const safeBuilds = Array.isArray(active_builds) ? active_builds : [];
+        const safeBuilds = Array.isArray(builds) ? builds : [];
         const safeDaemon = daemon || {};
 
         contentArea.innerHTML = `
@@ -563,13 +556,13 @@
                 </div>
             </div>
 
-            <!-- Active Builds Card -->
+            <!-- Running and recent builds of this daemon -->
             <div class="card">
                 <div class="card-header">
-                    <h2><span class="icon icon-build"></span> Active Builds</h2>
-                    <span class="text-small text-muted">${safeBuilds.length} active build${safeBuilds.length !== 1 ? 's' : ''}</span>
+                    <h2><span class="icon icon-build"></span> Builds on This Daemon</h2>
+                    <span class="text-small text-muted" id="build-count">${countBuilds(safeBuilds)}</span>
                 </div>
-                <div class="card-body">
+                <div class="card-body" id="builds-container">
                     ${renderBuilds(safeBuilds)}
                 </div>
             </div>
@@ -577,32 +570,16 @@
     }
 
     function renderBuilds(builds) {
-        if (!builds || builds.length === 0) {
+        if (builds.length === 0) {
             return `
                 <div class="empty-state">
-                    <span class="icon icon-check icon-large"></span>
-                    <p>No active builds on this daemon</p>
-                    <p class="text-small text-muted mt-2">Builds will appear here when Gradle tasks are running</p>
+                    <span class="icon icon-empty icon-large"></span>
+                    <p>No recent builds on this daemon</p>
+                    <p class="text-small text-muted mt-2">Only builds started through this Gradle MCP server are listed</p>
                 </div>
             `;
         }
-
-        const cards = builds.map(build => `
-            <div class="build-card">
-                <div class="build-info">
-                    <span class="badge badge-busy">BUILDING</span>
-                    <span class="build-task"><code>${escapeHtml(build.task || 'Unknown task')}</code></span>
-                    <span class="build-time text-muted">Started: ${build.start_time ? formatTime(build.start_time) : 'Unknown'}</span>
-                </div>
-                <div class="build-actions">
-                    <button class="btn btn-secondary btn-sm" onclick="viewLogs()">
-                        <span class="icon icon-logs"></span> View Output
-                    </button>
-                </div>
-            </div>
-        `).join('');
-
-        return `<div class="build-list">${cards}</div>`;
+        return renderBuildsTable(builds, { showDaemon: false });
     }
 
     // ===== Live Update Functions =====
@@ -625,16 +602,15 @@
         }
     }
 
-    function updateBuildsSection(builds) {
-        const buildsContainer = document.querySelector('.card:last-child .card-body');
-        const buildsCount = document.querySelector('.card:last-child .card-header .text-small');
-        
-        if (buildsContainer) {
-            buildsContainer.innerHTML = renderBuilds(builds);
-        }
-        if (buildsCount) {
-            buildsCount.textContent = `${builds.length} active build${builds.length !== 1 ? 's' : ''}`;
-        }
+    function updateBuildsSection(allBuilds) {
+        const container = document.getElementById('builds-container');
+        if (!container) return;  // The page shows an error instead
+        const builds = allBuilds.filter(build => build.daemon_pid === DAEMON_PID);
+        const scrollTop = container.querySelector('.builds-table')?.scrollTop || 0;
+        container.innerHTML = renderBuilds(builds);
+        document.getElementById('build-count').textContent = countBuilds(builds);
+        const table = container.querySelector('.builds-table');
+        if (table) table.scrollTop = scrollTop;
     }
 
     // ===== Error States =====
@@ -732,10 +708,6 @@
                 btn.disabled = false;
             }
         }
-    }
-
-    function viewLogs() {
-        window.location.href = '/logs/gradle';
     }
 
     // ===== Initialization =====

@@ -28,7 +28,7 @@ from gradle_mcp.build_output import (
     parse_failed_tasks,
     summarize,
 )
-from gradle_mcp.daemons import parse_daemon_status, read_memory_mb
+from gradle_mcp.daemons import DaemonFinder, parse_daemon_status, read_memory_mb
 from gradle_mcp.safety import (
     redact_command,
     split_property_flag,
@@ -108,6 +108,8 @@ MAX_LINE_CHARS = 10_000
 
 # How many lines of each stream are kept to work out why a build failed
 MAX_KEPT_LINES = 50_000
+# How often the daemon logs are searched for a build that just started
+DAEMON_SEARCH_SECONDS = 0.5
 
 # How long to wait for the rest of the output once Gradle has exited. A process that the build
 # left behind can hold the pipe open forever.
@@ -377,6 +379,15 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
 
     # Everything else is INFO - don't assume stderr means error
     return "INFO"
+
+
+async def _record_daemon(finder: DaemonFinder, build_id: str) -> None:
+    """Look for the daemon of a running build until it is found, for the dashboard."""
+    while _log_store:
+        if pid := await asyncio.to_thread(finder.find):
+            _log_store.set_build_daemon(build_id, pid)
+            return
+        await asyncio.sleep(DAEMON_SEARCH_SECONDS)
 
 
 class GradleWrapper:
@@ -1079,8 +1090,17 @@ class GradleWrapper:
 
         # Track this build in the dashboard
         build_id: str | None = None
+        # How the build ended. Stays like this when the client cancels the call
+        status = "cancelled"
+        env = self._build_execution_environment()
+        finder: DaemonFinder | None = None
         if _log_store:
             build_id = _log_store.start_build(label)
+            try:
+                finder = DaemonFinder(env["GRADLE_USER_HOME"])
+                env[finder.variable] = "1"
+            except OSError as e:
+                logger.debug(f"Can't read the daemon logs: {e}")
 
         progress = BuildProgress(label)
         started_at = time.time()
@@ -1089,7 +1109,9 @@ class GradleWrapper:
         stderr_lines: deque[str] = deque(maxlen=MAX_KEPT_LINES)
         all_lines: deque[str] = deque(maxlen=MAX_KEPT_LINES)
 
-        def result(error: ErrorInfo | None) -> dict:
+        def result(error: ErrorInfo | None, ended: str = "failed") -> dict:
+            nonlocal status
+            status = ended if error else "succeeded"
             output, omitted = condense_output(
                 list(all_lines), root=self.project_root, failed=error is not None
             )
@@ -1103,6 +1125,7 @@ class GradleWrapper:
 
         readers: list[asyncio.Task[None]] = []
         reporter: asyncio.Task[None] | None = None
+        daemon_search: asyncio.Task[None] | None = None
         process: asyncio.subprocess.Process | None = None
         finished = False
         try:
@@ -1115,11 +1138,13 @@ class GradleWrapper:
                 stderr=asyncio.subprocess.PIPE,
                 # Own process group, so that stopping the build also stops the wrapper's children
                 start_new_session=True,
-                env=self._build_execution_environment(),
+                env=env,
             )
             _running_processes.add(process)
             if build_id:
                 _running_builds[build_id] = process
+                if finder:
+                    daemon_search = asyncio.create_task(_record_daemon(finder, build_id))
 
             # Notify dashboard that a task started (may have spawned a new daemon)
             if _emit_daemons_changed:
@@ -1159,12 +1184,12 @@ class GradleWrapper:
                     daemon_monitor.add_log("gradle", message, "ERROR")
                 await _terminate_build(process)
                 await asyncio.wait(readers, timeout=OUTPUT_DRAIN_SECONDS)
-                return result(_simple_error(message))
+                return result(_simple_error(message), "timed_out")
             finished = True
             await asyncio.wait(readers, timeout=OUTPUT_DRAIN_SECONDS)
 
             if build_id in _cancelled_builds:
-                return result(_simple_error(f"{kind} was stopped by cancel_build"))
+                return result(_simple_error(f"{kind} was stopped by cancel_build"), "cancelled")
 
             if process.returncode == 0:
                 logger.info(f"{kind} {label} completed successfully")
@@ -1194,10 +1219,15 @@ class GradleWrapper:
                 _running_processes.discard(process)
             for reader in readers:
                 reader.cancel()
+            if daemon_search:
+                daemon_search.cancel()
             if build_id and _log_store:
+                # A short build can end before the search saw its daemon
+                if finder and process and not _log_store.has_daemon(build_id):
+                    _log_store.set_build_daemon(build_id, finder.find())
                 _running_builds.pop(build_id, None)
                 _cancelled_builds.discard(build_id)
-                _log_store.end_build(build_id)
+                _log_store.end_build(build_id, status)
             if process and _emit_daemons_changed:
                 _emit_daemons_changed()
 

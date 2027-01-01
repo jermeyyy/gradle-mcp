@@ -262,6 +262,11 @@
             color: var(--text-secondary);
         }
 
+        .badge-failed {
+            background-color: rgba(241, 76, 76, 0.2);
+            color: #ff8080;
+        }
+
         /* Empty state */
         .empty-state {
             text-align: center;
@@ -392,42 +397,27 @@
             white-space: pre-wrap;
         }
 
-        /* Active builds styles */
-        .build-list {
-            display: flex;
-            flex-direction: column;
-            gap: 12px;
+        /* Builds */
+        .builds-table {
+            max-height: 430px;
+            overflow: auto;
         }
 
-        .build-card {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 15px 20px;
-            background-color: var(--bg-tertiary);
-            border: 1px solid var(--accent-yellow);
-            border-left: 4px solid var(--accent-yellow);
-            border-radius: 6px;
+        .builds-table th {
+            position: sticky;
+            top: 0;
         }
 
-        .build-info {
-            display: flex;
-            align-items: center;
-            gap: 15px;
+        .build-task {
+            overflow-wrap: anywhere;
         }
 
-        .build-daemon {
-            color: var(--text-secondary);
+        .nowrap {
+            white-space: nowrap;
         }
 
-        .build-version {
-            color: var(--text-muted);
-            font-size: 0.85rem;
-        }
-
-        .build-actions {
-            display: flex;
-            gap: 8px;
+        .link {
+            color: var(--accent-blue);
         }
 
         /* Loading spinner */
@@ -467,6 +457,7 @@
         {% block extra_styles %}{% endblock %}
     </style>
     <script src="{{ url_for('static', filename='socket.io/socket.io.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='builds.js') }}"></script>
 </head>
 <body>
     <div role="alert"><div id="connection-lost" class="connection-lost" hidden></div></div>

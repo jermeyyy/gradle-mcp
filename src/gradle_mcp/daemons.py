@@ -2,7 +2,9 @@
 
 import re
 import subprocess
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 _STATUS_LINE = re.compile(r"^\s*(\d+)\s+([A-Z_]+)\s*(.*)$")
 _VERSION = re.compile(r"^\d+\.\d\S*$")
@@ -52,3 +54,43 @@ def read_memory_mb(pids: list[str]) -> dict[str, int]:
         return {}
     rows = (line.split() for line in result.stdout.splitlines())
     return {row[0]: int(row[1]) // 1024 for row in rows if len(row) == 2 and row[1].isdigit()}
+
+
+class DaemonFinder:
+    """Finds the daemon that runs a build.
+
+    Gradle doesn't tell its caller which daemon it picked. But each daemon writes the names of the
+    client's environment variables to its own log when it starts a build, so a variable with a
+    unique name identifies the daemon, also when several builds run at once. The variable's value
+    isn't logged, and the configuration cache ignores variables that the build doesn't read.
+    """
+
+    def __init__(self, gradle_user_home: str | Path) -> None:
+        """Remember how long the daemon logs are now, so that only what follows is searched.
+
+        Args:
+            gradle_user_home: GRADLE_USER_HOME of the build.
+        """
+        self.variable = f"GRADLE_MCP_BUILD_{uuid.uuid4().hex}"
+        self._home = Path(gradle_user_home)
+        self._searched = {log: log.stat().st_size for log in self._logs()}
+
+    def _logs(self) -> list[Path]:
+        return list(self._home.glob("daemon/*/daemon-*.out.log"))
+
+    def find(self) -> str | None:
+        """Get the PID of the daemon that runs the build, or None if none has started it yet."""
+        needle = self.variable.encode()
+        for log in self._logs():
+            start = self._searched.get(log, 0)
+            try:
+                with log.open("rb") as file:
+                    file.seek(start)
+                    text = file.read()
+            except OSError:  # Deleted or not readable
+                continue
+            if needle in text:
+                return log.name.removeprefix("daemon-").removesuffix(".out.log")
+            # The name can be half written, so its possible start is read again next time
+            self._searched[log] = start + max(0, len(text) - len(needle))
+        return None

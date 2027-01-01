@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Build Output{% endblock %}
+{% block title %}{{ build.task if build else 'All Builds' }} · Build Output{% endblock %}
 
 {% block extra_styles %}
 <style>
@@ -85,7 +85,8 @@
 
     .log-message {
         color: var(--text-primary);
-        word-break: break-word;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;  /* Keeps the indentation of stack traces */
     }
 
     .log-empty {
@@ -94,20 +95,22 @@
         color: var(--text-muted);
     }
 
-    .back-link {
-        color: var(--accent-blue);
-        text-decoration: none;
-        display: inline-flex;
+    .log-build {
+        margin-right: 12px;
+        flex-shrink: 0;
+        min-width: 70px;
+    }
+
+    .build-facts {
+        display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 5px;
+        gap: 10px 30px;
     }
 
-    .back-link:hover {
-        text-decoration: underline;
-    }
-
-    .clear-btn {
-        margin-left: 15px;
+    .build-facts dt {
+        color: var(--text-secondary);
+        font-size: 0.8rem;
     }
 </style>
 {% endblock %}
@@ -115,18 +118,30 @@
 {% block content %}
 <header>
     <div class="container">
-        <h1><span class="icon icon-logs"></span> Gradle Build Output</h1>
+        <h1><span class="icon icon-logs"></span> {{ 'Build Output' if build else 'Output of All Builds' }}</h1>
         <div>
+            {% if build %}
+            <a href="/api/builds/{{ build.id }}/log" class="btn btn-secondary">Full Log</a>
+            {% else %}
             <button class="btn btn-secondary" onclick="clearLogs()">Clear Logs</button>
+            {% endif %}
             <a href="/" class="btn btn-secondary" style="margin-left: 10px;">← Back to Dashboard</a>
         </div>
     </div>
 </header>
 
 <div class="container">
+    {% if build %}
     <div class="card">
         <div class="card-header">
-            <h2>Log Entries</h2>
+            <h2 class="build-task"><code>{{ build.task }}</code></h2>
+        </div>
+        <div class="card-body" id="build-facts"></div>
+    </div>
+    {% endif %}
+    <div class="card">
+        <div class="card-header">
+            <h2>Output</h2>
             <div class="log-controls">
                 <label>
                     <input type="checkbox" id="auto-scroll" checked>
@@ -149,12 +164,13 @@
 {% block scripts %}
 <script>
     const MAX_ROWS = {{ page_size }};
+    const BUILD_ID = {{ (build.id if build else none) | tojson }};  // null for all builds
     let lastLogId = 0;
 
     // Connection handlers
     socket.on('connect', () => {
         console.log('WebSocket connected');
-        socket.emit('request_logs');
+        socket.emit('request_logs', BUILD_ID);
     });
 
     // Handle full logs update
@@ -166,6 +182,22 @@
 
     // Handle a batch of new log entries (real-time)
     socket.on('new_logs', appendLogs);
+
+    // Show the build's current state
+    socket.on('builds_update', (builds) => {
+        if (!BUILD_ID) return;
+        const build = builds.find(build => build.id === BUILD_ID);
+        document.getElementById('build-facts').innerHTML = build ? `
+            <dl class="build-facts">
+                <div><dt>Result</dt><dd>${buildBadge(build)}</dd></div>
+                <div><dt>Started</dt><dd>${formatBuildStart(build.start_time)}</dd></div>
+                <div><dt>Duration</dt><dd>${buildDuration(build)}</dd></div>
+                <div><dt>Daemon</dt><dd>${daemonLink(build)}</dd></div>
+            </dl>
+        ` : `
+            <p>This build is not kept any more. Only the last {{ kept_builds }} builds are kept, until the server restarts.</p>
+        `;
+    });
 
     // Handle logs cleared
     socket.on('logs_cleared', () => {
@@ -199,13 +231,14 @@
         }
 
         const rows = container.querySelectorAll('.log-entry').length;
-        document.getElementById('log-count').textContent = `${rows} entries`;
+        document.getElementById('log-count').textContent = 
+            rows < MAX_ROWS ? `${rows} entries` : `Newest ${rows} entries`;
 
         if (rows === 0) {
             container.innerHTML = `
                 <div class="log-empty">
                     <p><span class="icon icon-empty"></span> No logs available</p>
-                    <p class="text-small mt-2">Logs will appear here as the daemon processes tasks</p>
+                    <p class="text-small mt-2">Output appears here while a build runs</p>
                 </div>
             `;
         } else if (document.getElementById('auto-scroll').checked) {
@@ -217,9 +250,17 @@
     function renderLog(log) {
         return `<div class="log-entry">
             <span class="log-timestamp">${formatTimestamp(log.timestamp)}</span>
+            ${BUILD_ID ? '' : buildLink(log)}
             <span class="log-level log-level-${log.level.toLowerCase()}">${log.level}</span>
             <span class="log-message">${escapeHtml(log.message)}</span>
         </div>`;
+    }
+
+    // Says which build printed a line, where the lines of all builds are mixed
+    function buildLink(log) {
+        if (!log.build_id) return '<span class="log-build"></span>';
+        const url = buildUrl({ id: log.build_id });
+        return `<a class="log-build link" href="${url}">${escapeHtml(log.build_id)}</a>`;
     }
 
     // Format ISO timestamp to time only
@@ -232,11 +273,5 @@
         }
     }
 
-    // Escape HTML to prevent XSS
-    function escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    }
 </script>
 {% endblock %}

@@ -145,11 +145,14 @@
 </header>
 
 <div class="container">
-    <!-- Active Builds Card (shows BUSY daemons) -->
+    <!-- Running and recent builds -->
     <div class="card">
         <div class="card-header">
-            <h2><span class="icon icon-build"></span> Active Builds</h2>
-            <span class="text-small text-muted" id="build-count">0 builds</span>
+            <h2><span class="icon icon-build"></span> Builds</h2>
+            <span class="text-small text-muted">
+                <span id="build-count">0 builds</span> ·
+                <a class="link" href="/logs">All output</a>
+            </span>
         </div>
         <div class="card-body" id="builds-container">
             <div class="empty-state">
@@ -184,6 +187,8 @@
 {% block scripts %}
 <script>
     let isConnected = false;
+    let currentBuilds = [];
+    let currentDaemons = null;  // Unknown until the first update
 
     // ===== Toast Notifications =====
     function showToast(type, title, message, duration = 5000) {
@@ -246,14 +251,6 @@
         };
     }
 
-    // ===== Utility Functions =====
-    function escapeHtml(text) {
-        if (!text) return '';
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    }
-
     // Connection status
     socket.on('connect', () => {
         isConnected = true;
@@ -269,19 +266,21 @@
 
     // Handle daemon updates from server
     socket.on('daemons_update', (daemons) => {
+        currentDaemons = daemons;
         renderDaemons(daemons);
         updateStatus('Live', 'icon-check');
     });
 
     // The daemons are unknown, because asking Gradle for them failed
     socket.on('daemons_error', ({ error }) => {
+        currentDaemons = null;
         renderDaemonsError(error);
         updateStatus('Live', 'icon-check');
     });
 
-    // Handle active builds updates from server
+    // Handle updates of the running and recent builds from server
     socket.on('builds_update', (builds) => {
-        renderActiveBuilds(builds);
+        renderBuilds(builds);
         updateStatus('Live', 'icon-check');
     });
 
@@ -296,40 +295,41 @@
         statusIndicator.innerHTML = `<span class="icon ${iconClass}"></span> ${text} (${now})`;
     }
 
-    // Render active builds (from internal tracking)
-    function renderActiveBuilds(builds) {
-        const container = document.getElementById('builds-container');
-        const countEl = document.getElementById('build-count');
+    // Render running and recent builds
+    function renderBuilds(builds) {
+        currentBuilds = builds;
+        // The daemons table shows what each daemon is building
+        if (currentDaemons) renderDaemons(currentDaemons);
 
-        countEl.textContent = `${builds.length} build${builds.length !== 1 ? 's' : ''} running`;
+        const container = document.getElementById('builds-container');
+        document.getElementById('build-count').textContent = countBuilds(builds);
 
         if (builds.length === 0) {
             container.innerHTML = `
                 <div class="empty-state">
-                    <span class="icon icon-check icon-large"></span>
-                    <p>No builds currently running</p>
-                    <p class="text-small text-muted mt-2">Active builds will appear here</p>
+                    <span class="icon icon-empty icon-large"></span>
+                    <p>No builds have run since the server started</p>
+                    <p class="text-small text-muted mt-2">Running and recent builds will appear here</p>
                 </div>
             `;
             return;
         }
 
-        const cards = builds.map(build => `
-            <div class="build-card">
-                <div class="build-info">
-                    <span class="badge badge-busy">BUILDING</span>
-                    <span class="build-task"><code>${build.task}</code></span>
-                    <span class="build-time text-muted">Started: ${formatTime(build.start_time)}</span>
-                </div>
-                <div class="build-actions">
-                    <button class="btn btn-secondary btn-sm" onclick="viewLogs()">
-                        <span class="icon icon-logs"></span> View Output
-                    </button>
-                </div>
-            </div>
-        `).join('');
+        const scrollTop = container.querySelector('.builds-table')?.scrollTop || 0;
+        container.innerHTML = renderBuildsTable(builds, { showDaemon: true });
+        container.querySelector('.builds-table').scrollTop = scrollTop;
+    }
 
-        container.innerHTML = `<div class="build-list">${cards}</div>`;
+    // What a daemon is building now, or how many recent builds it ran
+    function daemonBuilds(pid) {
+        const builds = currentBuilds.filter(build => build.daemon_pid === pid);
+        const running = builds.filter(build => build.status === 'running');
+        if (running.length > 0) {
+            return running.map(build =>
+                `<a class="link" href="${buildUrl(build)}"><code>${escapeHtml(build.task)}</code></a>`
+            ).join('<br>');
+        }
+        return builds.length > 0 ? `${builds.length} finished` : '—';
     }
 
     // Render daemons table
@@ -358,6 +358,7 @@
                         <th>Status</th>
                         <th>Gradle Version</th>
                         <th>Last Activity</th>
+                        <th>Builds</th>
                         <th>Actions</th>
                     </tr>
                 </thead>
@@ -374,13 +375,11 @@
                             <td class="text-small text-muted">
                                 ${daemon.last_activity ? formatTime(daemon.last_activity) : '—'}
                             </td>
+                            <td class="text-small build-task">${daemonBuilds(daemon.pid)}</td>
                             <td>
                                 <div style="display: flex; gap: 8px; align-items: center;">
                                     <button class="btn btn-primary btn-sm" onclick="viewDaemonDetails('${daemon.pid}')">
                                         Details
-                                    </button>
-                                    <button class="btn btn-secondary btn-sm" onclick="viewLogs('${daemon.pid}')">
-                                        <span class="icon icon-logs"></span> Logs
                                     </button>
                                     <button class="btn btn-danger btn-sm" onclick="stopDaemon('${daemon.pid}')">
                                         Stop
@@ -493,13 +492,8 @@
         // Also fetch builds via REST API since there's no socket event for it
         fetch('/api/builds')
             .then(response => response.json())
-            .then(builds => renderActiveBuilds(builds))
+            .then(builds => renderBuilds(builds))
             .catch(error => console.error('Failed to refresh builds:', error));
-    }
-
-    // View logs for a daemon - all build output goes to 'gradle' logs
-    function viewLogs() {
-        window.location.href = `/logs/gradle`;
     }
 
     // View daemon details page

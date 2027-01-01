@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from gradle_mcp.dashboard import log_store
 from gradle_mcp.gradle import GradleWrapper
 
 GRADLE = shutil.which("gradle")
@@ -124,3 +125,48 @@ async def test_cancelling_stops_the_build_and_keeps_the_daemon(project: Path):
     status = await gradle.daemon_status()
     assert [d.status for d in status["daemons"]] == ["IDLE"]
     assert all(status["memory_mb"].values())
+
+
+async def test_builds_name_the_daemon_that_ran_them(project: Path, tmp_path: Path):
+    """Builds that run at once need two daemons, and a later build reuses one of them."""
+    (tmp_path / "gradlew").symlink_to(project / "gradlew")
+    (tmp_path / "settings.gradle").write_text("rootProject.name = 'parallel'\n")
+    (tmp_path / "build.gradle").write_text(
+        """
+        def own = ProcessHandle.current().pid()
+        ["a", "b"].each { name ->
+            tasks.register(name) {
+                def (mine, other) = [file("$name-started"), file("${name == "a" ? "b" : "a"}-started")]
+                doLast {
+                    println "daemon $own"
+                    mine.text = ""
+                    while (!other.exists()) Thread.sleep(50)
+                }
+            }
+        }
+        tasks.register("last") { doLast { println "daemon $own" } }
+        """
+    )
+    # One project directory each, because builds of the same one wait for each other
+    other = tmp_path / "other"
+    other.mkdir()
+    for name in ("gradlew", "settings.gradle", "build.gradle"):
+        (other / name).symlink_to(tmp_path / name)
+    script = (tmp_path / "build.gradle").read_text().replace('file("', f'new File("{tmp_path}/')
+    (tmp_path / "build.gradle").write_text(script)
+
+    wrapper = GradleWrapper(str(tmp_path))
+    results = await asyncio.gather(
+        wrapper.run_task("a", timeout=90),
+        GradleWrapper(str(other)).run_task("b", timeout=90),
+    )
+    results.append(await wrapper.run_task("last"))
+
+    pids = []
+    for result in results:
+        assert result["success"], result
+        pid = log_store.get_build(result["build_id"])["daemon_pid"]
+        assert f"daemon {pid}" in result["output"]
+        pids.append(pid)
+    assert pids[0] != pids[1]
+    assert pids[2] in pids[:2]

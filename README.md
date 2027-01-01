@@ -57,6 +57,10 @@ The main dashboard provides:
 - **Quick Actions** — One-click daemon management (stop all, refresh status)
 - **Auto-Refresh** — WebSocket-powered updates without manual refresh
 
+### Build History
+
+The dashboard lists running builds and the last 20 builds with their result, duration and the daemon that ran them, until the server restarts. Each build has its own output page, so the output of parallel builds is not mixed, and its full log can be opened as plain text. A daemon's page lists only the builds which that daemon ran.
+
 ### Build Logs Viewer
 
 <p align="center">
@@ -252,7 +256,7 @@ Clean build artifacts for a project.
 ---
 
 #### `get_build_log(build_id, contains, start_line, max_lines)`
-Read or search the full output of one of the last 10 builds, also while it is running.
+Read or search the full output of one of the last 20 builds, also while it is running.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
