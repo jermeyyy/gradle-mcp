@@ -91,7 +91,7 @@ The MCP server includes a web dashboard for monitoring Gradle activity:
 - **Features**:
   - Real-time daemon status monitoring
   - Running and recent builds with their result, duration and daemon
-  - Output of each build
+  - Build log viewing
   - Memory usage visualization
 
 Use the dashboard for continuous monitoring during long build sessions.
