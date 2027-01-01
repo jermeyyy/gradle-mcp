@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from gradle_mcp.daemons import DaemonFinder
 from gradle_mcp.dashboard import (
     DaemonInfo,
     DaemonMonitor,
@@ -214,7 +215,7 @@ class TestFlaskApp:
             # Should return a list (may be empty if no daemons running)
             assert isinstance(data, list)
 
-    @pytest.mark.parametrize("url", ["/", "/logs/gradle", "/daemon/1"])
+    @pytest.mark.parametrize("url", ["/", "/logs", "/daemon/1"])
     def test_pages_work_without_internet(self, url):
         """A page loads its scripts, styles and images from the dashboard only."""
         app, _ = create_app(DaemonMonitor(Path(".")))
@@ -295,7 +296,7 @@ class TestFlaskApp:
         assert not names & {"logs_update", "new_logs"}
 
         log_page.disconnect()
-        assert app.config["log_viewers"] == set()
+        assert app.config["log_viewers"] == {}
 
     def test_cleared_logs_are_not_sent_later(self):
         """Lines waiting for the next batch are dropped when the logs are cleared."""
@@ -412,7 +413,7 @@ class TestFlaskApp:
                     # Verify response structure
                     assert "daemon" in data
                     assert "config" in data
-                    assert "active_builds" in data
+                    assert data["builds"] == []
 
                     # Verify daemon info
                     assert data["daemon"]["pid"] == "12345"
@@ -551,3 +552,112 @@ class TestFailedStatusCheck:
             wait_for("daemons_update")
         finally:
             server.stop()
+
+
+class TestBuilds:
+    """Each build is shown with its own output, result and daemon."""
+
+    @pytest.fixture
+    def app(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("GRADLE_WRAPPER", raising=False)
+        (tmp_path / "gradlew").write_text("")
+        monitor = DaemonMonitor(tmp_path)
+        monitor.get_daemons = lambda fresh=False: [DaemonInfo(pid="11", status="IDLE")]
+        return create_app(monitor)
+
+    def test_parallel_builds_are_not_mixed(self, app):
+        app, socketio = app
+        first, second = log_store.start_build("one"), log_store.start_build("two")
+        pages = {build: socketio.test_client(app) for build in (first, second)}
+        log_store.add_log("first before", build_id=first)
+        for build, page in pages.items():
+            page.emit("request_logs", build)
+        for i in range(50):
+            log_store.add_log(f"first {i}", build_id=first)
+            log_store.add_log(f"second {i}", build_id=second)
+        log_store.add_log("  indented <b>", build_id=first)
+        time.sleep(LOG_BATCH_SECONDS + 0.3)
+
+        received = {
+            build: [
+                entry["message"]
+                for event in page.get_received()
+                if event["name"] in ("logs_update", "new_logs")
+                for entry in event["args"][0]
+            ]
+            for build, page in pages.items()
+        }
+        assert received[first] == [
+            "first before",
+            *(f"first {i}" for i in range(50)),
+            "  indented <b>",
+        ]
+        assert received[second] == [f"second {i}" for i in range(50)]
+
+        with app.test_client() as client:
+            log = client.get(f"/api/builds/{first}/log")
+            assert log.mimetype == "text/plain"
+            assert log.get_data(as_text=True).endswith("first 49\n  indented <b>\n")
+            assert client.get(f"/builds/{first}").status_code == 200
+
+    def test_clearing_the_shared_log_keeps_the_output_of_builds(self, app):
+        build = log_store.start_build("one")
+        log_store.add_log("kept", build_id=build)
+        with app[0].test_client() as client:
+            client.post("/api/logs/gradle/clear")
+            assert client.get("/api/logs/gradle").get_json() == []
+            assert client.get(f"/api/builds/{build}/log").get_data(as_text=True) == "kept\n"
+
+    def test_unknown_build(self, app):
+        with app[0].test_client() as client:
+            page = client.get("/builds/%3Cscript%3Ebad")
+            assert page.status_code == 404
+            assert "<script>bad" not in page.get_data(as_text=True)
+            assert client.get("/api/builds/build_0/log").status_code == 404
+
+    def test_daemon_details_list_only_its_builds(self, app):
+        mine, other = log_store.start_build("mine"), log_store.start_build("other")
+        log_store.set_build_daemon(mine, "11")
+        log_store.set_build_daemon(other, "22")
+        log_store.end_build(mine, "failed")
+        with app[0].test_client() as client:
+            [build] = client.get("/api/daemons/11/details").get_json()["builds"]
+        assert (build["id"], build["status"]) == (mine, "failed")
+
+    def test_only_recent_builds_are_kept_and_running_ones_always(self):
+        running = log_store.start_build("long")
+        builds = [log_store.start_build("short") for _ in range(log_store.MAX_KEPT_BUILDS + 5)]
+        for build in builds:
+            log_store.end_build(build, "succeeded")
+        newest = log_store.start_build("newest")
+        ids = [build["id"] for build in log_store.get_builds()]
+        assert ids[0] == newest
+        assert running in ids
+        assert builds[0] not in ids and builds[-1] in ids
+        log_store.end_build(running, "succeeded")
+
+
+def test_daemon_finder_reads_only_what_follows(tmp_path):
+    """A variable's name is found in new log lines, also when it was half written before."""
+    logs = tmp_path / "daemon" / "8.14"
+    logs.mkdir(parents=True)
+    (logs / "daemon-1.out.log").write_text("old\n")
+    finder = DaemonFinder(tmp_path)
+    assert finder.find() is None
+    with (logs / "daemon-1.out.log").open("a") as log:
+        log.write(f"env variables: [PATH, {finder.variable[:30]}")
+        log.flush()
+        assert finder.find() is None
+        log.write(f"{finder.variable[30:]}]")
+    (logs / "daemon-2.out.log").write_text("env variables: [PATH]")
+    assert finder.find() == "1"
+    assert DaemonFinder(tmp_path).find() is None
+    assert DaemonFinder(tmp_path / "missing").find() is None
+
+
+@pytest.fixture(autouse=True)
+def end_started_builds():
+    """Don't leave builds running for the tests of other files."""
+    yield
+    for build in log_store.get_active_builds():
+        log_store.end_build(build["id"], "cancelled")

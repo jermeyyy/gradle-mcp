@@ -90,8 +90,8 @@ The MCP server includes a web dashboard for monitoring Gradle activity:
 - **Access URL**: http://localhost:3333 (or next available port if 3333 is in use)
 - **Features**:
   - Real-time daemon status monitoring
-  - Active task tracking
-  - Build log viewing
+  - Running and recent builds with their result, duration and daemon
+  - Output of each build
   - Memory usage visualization
 
 Use the dashboard for continuous monitoring during long build sessions.
@@ -646,7 +646,7 @@ async def get_build_log(
     """Read the full output of a recent build, also while it is still running.
 
     Use it when `omitted_lines` in a result isn't 0, or to search the output of a build.
-    The last 10 builds are kept until the server restarts.
+    The last 20 builds are kept until the server restarts.
 
     Args:
         build_id: `build_id` from a run_task or clean result. Default: the latest build.

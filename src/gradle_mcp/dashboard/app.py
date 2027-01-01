@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 from flask_socketio import SocketIO, emit, join_room
 
 from . import log_store
@@ -19,16 +19,18 @@ REFRESH_SECONDS = 15.0
 LOG_PAGE_SIZE = 500
 # How long new log entries are collected before they are sent to the log pages
 LOG_BATCH_SECONDS = 0.2
-# Socket.IO room of the pages that show logs
-LOG_ROOM = "logs"
 
 # Global SocketIO instance for emitting events from other modules
 _socketio: SocketIO | None = None
 _app: Flask | None = None
 
+# Held while sending builds, so that an older list can't arrive after a newer one
+_builds_send_lock = threading.Lock()
+
 # Held while sending logs, so that a batch read before a clear can't arrive after it
 _log_send_lock = threading.Lock()
-_last_sent_log_id = 0
+# ID of the last entry sent to each room
+_last_sent_log_ids: dict[str, int] = {}
 _log_batch_scheduled = threading.Event()
 
 
@@ -45,6 +47,11 @@ def daemons_event(monitor: DaemonMonitor, fresh: bool = False) -> tuple[str, Any
         return "daemons_error", {"error": str(e)}
 
 
+def log_room(build_id: str | None) -> str:
+    """Get the Socket.IO room of the pages that show a build's logs, or those of all builds."""
+    return f"logs:{build_id or ''}"
+
+
 def schedule_log_batch() -> None:
     """Send new log entries to the open log pages soon, together with others that follow."""
     if not (_app and _app.config["log_viewers"]) or _log_batch_scheduled.is_set():
@@ -57,26 +64,29 @@ def schedule_log_batch() -> None:
 
 def _send_log_batch() -> None:
     """Send the entries added since the last batch, skipping any a page would drop right away."""
-    global _last_sent_log_id
     # Cleared before reading, so an entry added from now on schedules the next batch
     _log_batch_scheduled.clear()
+    if not (_socketio and _app):
+        return
     with _log_send_lock:
-        entries = log_store.get_logs(limit=LOG_PAGE_SIZE, after_id=_last_sent_log_id)
-        if entries and _socketio:
-            _last_sent_log_id = entries[-1]["id"]
-            _socketio.emit("new_logs", entries, namespace="/", to=LOG_ROOM)
+        for build_id in set(_app.config["log_viewers"].copy().values()):
+            room = log_room(build_id)
+            entries = log_store.get_logs(
+                LOG_PAGE_SIZE, after_id=_last_sent_log_ids.get(room, 0), build_id=build_id
+            )
+            if entries:
+                _last_sent_log_ids[room] = entries[-1]["id"]
+                _socketio.emit("new_logs", entries, namespace="/", to=room)
 
 
 def emit_builds_changed() -> None:
-    """Notify clients that active builds have changed."""
+    """Notify clients that the running or finished builds have changed."""
     if _socketio:
-        # Get builds immediately to capture current state
-        builds = log_store.get_active_builds()
-
         # Emit from a background thread to ensure it works from async context
         def do_emit() -> None:
-            if _socketio:
-                _socketio.emit("builds_update", builds, namespace="/")
+            with _builds_send_lock:
+                if _socketio:
+                    _socketio.emit("builds_update", log_store.get_builds(), namespace="/")
 
         threading.Thread(target=do_emit, daemon=True).start()
 
@@ -159,8 +169,9 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
     app.config["daemon_monitor"] = daemon_monitor
     # IDs of connected pages. Without any, there is no need to ask Gradle for its status
     app.config["clients"] = set()
-    # IDs of connected pages that show logs. Without any, new log lines aren't sent at all
-    app.config["log_viewers"] = set()
+    # IDs of connected pages that show logs, and the build each one shows, or None for all builds.
+    # Without any, new log lines aren't sent at all
+    app.config["log_viewers"] = {}
 
     @app.before_request
     def reject_other_websites() -> Any:
@@ -180,10 +191,24 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         """Dashboard index page."""
         return render_template("index.html")
 
+    @app.route("/logs")
     @app.route("/logs/<daemon_id>")
-    def log_viewer(daemon_id: str) -> str:
-        """Log viewer page for a specific daemon."""
-        return render_template("logs.html", daemon_id=daemon_id, page_size=LOG_PAGE_SIZE)
+    def log_viewer(daemon_id: str | None = None) -> str:
+        """Log viewer page for all builds together. Older links name a daemon, which is ignored."""
+        return render_template("logs.html", build=None, page_size=LOG_PAGE_SIZE)
+
+    @app.route("/builds/<build_id>")
+    def build_page(build_id: str) -> Any:
+        """Page of one build with its output."""
+        build = log_store.get_build(build_id)
+        # Also shown for an unknown build, because the page explains why it can be missing
+        page = render_template(
+            "logs.html",
+            build=build or {"id": build_id, "task": build_id},
+            page_size=LOG_PAGE_SIZE,
+            kept_builds=log_store.MAX_KEPT_BUILDS,
+        )
+        return page, 200 if build else 404
 
     @app.route("/api/daemons")
     def api_daemons() -> Any:
@@ -201,15 +226,27 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
 
     @app.route("/api/builds")
     def api_builds() -> Any:
-        """API endpoint to get active builds."""
-        builds = log_store.get_active_builds()
-        return jsonify(builds)
+        """API endpoint to get the running and recently finished builds, newest first."""
+        return jsonify(log_store.get_builds())
+
+    @app.route("/api/builds/<build_id>/log")
+    def api_build_log(build_id: str) -> Any:
+        """API endpoint to get a build's whole output as plain text."""
+        found = log_store.find_build_log(build_id, max_lines=log_store.MAX_BUILD_LINES)
+        if found is None:
+            return jsonify({"error": "Build not found"}), 404
+        log, lines = found
+        text = "".join(f"{line}\n" for _, line in lines)
+        if len(lines) < log.total_lines:
+            text = f"[{log.total_lines - len(lines)} older lines are no longer kept]\n{text}"
+        return Response(
+            text, mimetype="text/plain", headers={"X-Content-Type-Options": "nosniff"}
+        )
 
     @app.route("/api/logs/<daemon_pid>")
     def api_logs(daemon_pid: str) -> Any:
-        """API endpoint to get build logs."""
+        """API endpoint to get the logs of all builds together."""
         limit = request.args.get("limit", 500, type=int)
-        # Gradle doesn't say which daemon ran a build, so all daemons share the build logs
         logs = log_store.get_logs(limit=limit)
         return jsonify(logs)
 
@@ -218,7 +255,7 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         """API endpoint to clear logs."""
         with _log_send_lock:
             log_store.clear_logs()
-            socketio.emit("logs_cleared", {}, to=LOG_ROOM)
+            socketio.emit("logs_cleared", {}, to=log_room(None))
         return jsonify({"success": True})
 
     @app.route("/api/daemons/stop", methods=["POST"])
@@ -276,14 +313,13 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
             config = wrapper.get_config()
             config["runtime_jvm_args"] = []
 
-        # Get builds for this daemon
-        builds = log_store.get_active_builds()
-        daemon_builds = [b for b in builds if b.get("daemon_pid") == pid]
+        # Running and finished builds of this daemon
+        builds = [b for b in log_store.get_builds() if b["daemon_pid"] == pid]
 
         return jsonify({
             "daemon": daemon.to_dict(),
             "config": config,
-            "active_builds": daemon_builds
+            "builds": builds
         })
 
     @app.route("/daemon/<daemon_pid>")
@@ -298,13 +334,13 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         app.config["clients"].add(request.sid)  # type: ignore[attr-defined]
         monitor: DaemonMonitor = app.config["daemon_monitor"]
         emit(*daemons_event(monitor))
-        emit("builds_update", log_store.get_active_builds())
+        emit("builds_update", log_store.get_builds())
 
     @socketio.on("disconnect")
     def handle_disconnect(*args: object) -> None:
         """Forget a disconnected client."""
         app.config["clients"].discard(request.sid)  # type: ignore[attr-defined]
-        app.config["log_viewers"].discard(request.sid)  # type: ignore[attr-defined]
+        app.config["log_viewers"].pop(request.sid, None)  # type: ignore[attr-defined]
 
     @socketio.on("request_daemons")
     def handle_request_daemons() -> None:
@@ -313,12 +349,17 @@ def create_app(daemon_monitor: DaemonMonitor) -> tuple[Flask, SocketIO]:
         emit(*daemons_event(monitor))
 
     @socketio.on("request_logs")
-    def handle_request_logs() -> None:
-        """Send the recent logs, and from now on also new ones."""
+    def handle_request_logs(build_id: str | None = None) -> None:
+        """Send the recent logs of a build or of all builds, and from now on also new ones."""
         with _log_send_lock:
-            join_room(LOG_ROOM)
-            app.config["log_viewers"].add(request.sid)  # type: ignore[attr-defined]
-            emit("logs_update", log_store.get_logs(limit=LOG_PAGE_SIZE))
+            join_room(log_room(build_id))
+            entries = log_store.get_logs(LOG_PAGE_SIZE, build_id=build_id)
+            viewers = app.config["log_viewers"]
+            if entries and build_id not in viewers.values():
+                # Nobody waits for older entries, so the next batch starts after these
+                _last_sent_log_ids[log_room(build_id)] = entries[-1]["id"]
+            viewers[request.sid] = build_id  # type: ignore[attr-defined]
+            emit("logs_update", entries)
 
     return app, socketio
 

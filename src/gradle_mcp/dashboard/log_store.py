@@ -1,42 +1,76 @@
 """Simple shared log storage for Gradle build output."""
 
+import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from itertools import takewhile
 from threading import Lock
-from typing import Any
+from typing import Any, NamedTuple
 
-# Module-level shared storage - this will be shared across all imports
-_logs: deque = deque(maxlen=5000)
-_log_counter = 0  # ID of the newest entry, never reset, so a page can tell old entries from new
-_lock = Lock()
-
-# Track active builds
-_active_builds: dict[str, dict[str, Any]] = {}  # build_id -> {task, start_time, ...}
-_build_counter = 0
-
-# Output of the most recent builds, so an agent can read what a tool result left out
-MAX_KEPT_BUILDS = 10
+# How many builds are kept, with their output, for the dashboard and for get_build_log
+MAX_KEPT_BUILDS = 20
 MAX_BUILD_LINES = 50_000
+
+
+class LogEntry(NamedTuple):
+    """One printed line."""
+
+    id: int
+    timestamp: float
+    level: str
+    message: str
+    build_id: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary for JSON serialization."""
+        return {
+            **self._asdict(),
+            "timestamp": datetime.fromtimestamp(self.timestamp).astimezone().isoformat(),
+        }
 
 
 @dataclass
 class BuildLog:
-    """Output of one build."""
+    """A build and its output."""
 
     build_id: str
     task: str
-    running: bool = True
+    status: str = "running"  # Then succeeded, failed, timed_out or cancelled
+    start_time: float = field(default_factory=time.time)
+    duration: float | None = None  # Seconds, known once the build ended
+    daemon_pid: str | None = None  # None as long as it is unknown
     total_lines: int = 0
-    lines: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_BUILD_LINES))
+    lines: deque[LogEntry] = field(default_factory=lambda: deque(maxlen=MAX_BUILD_LINES))
+
+    @property
+    def running(self) -> bool:
+        """Whether the build hasn't ended yet."""
+        return self.status == "running"
 
     @property
     def first_line(self) -> int:
         """Number of the oldest line still kept, counting from 1."""
         return self.total_lines - len(self.lines) + 1
 
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary for JSON serialization, without the output."""
+        return {
+            "id": self.build_id,
+            "task": self.task,
+            "status": self.status,
+            "start_time": datetime.fromtimestamp(self.start_time).astimezone().isoformat(),
+            "duration": self.duration,
+            "daemon_pid": self.daemon_pid,
+        }
 
+
+# Module-level shared storage - this will be shared across all imports
+_logs: deque[LogEntry] = deque(maxlen=5000)  # Output of all builds together
+_log_counter = 0  # ID of the newest entry, never reset, so a page can tell old entries from new
+_lock = Lock()
 _build_logs: OrderedDict[str, BuildLog] = OrderedDict()
+_build_counter = 0
 
 
 def start_build(task: str) -> str:
@@ -52,11 +86,6 @@ def start_build(task: str) -> str:
     with _lock:
         _build_counter += 1
         build_id = f"build_{_build_counter}"
-        _active_builds[build_id] = {
-            "id": build_id,
-            "task": task,
-            "start_time": datetime.now().isoformat(),
-        }
         _build_logs[build_id] = BuildLog(build_id, task)
         for old_id in list(_build_logs)[:-MAX_KEPT_BUILDS]:
             if not _build_logs[old_id].running:
@@ -67,30 +96,60 @@ def start_build(task: str) -> str:
     return build_id
 
 
-def end_build(build_id: str) -> None:
+def end_build(build_id: str, status: str) -> None:
     """Mark a build as completed.
 
     Args:
         build_id: The build ID from start_build.
+        status: How it ended: succeeded, failed, timed_out or cancelled.
     """
     with _lock:
-        if build_id in _active_builds:
-            del _active_builds[build_id]
-        if build_id in _build_logs:
-            _build_logs[build_id].running = False
+        if build := _build_logs.get(build_id):
+            build.status = status
+            build.duration = max(0.0, time.time() - build.start_time)
 
     # Notify dashboard
     _emit_builds_update()
 
 
-def get_active_builds() -> list[dict[str, Any]]:
-    """Get list of active builds.
+def has_daemon(build_id: str) -> bool:
+    """Check if the daemon that runs a build is known."""
+    with _lock:
+        build = _build_logs.get(build_id)
+        return build is not None and build.daemon_pid is not None
 
-    Returns:
-        List of active build dictionaries.
+
+def set_build_daemon(build_id: str, pid: str | None) -> None:
+    """Record which daemon runs a build.
+
+    Args:
+        build_id: The build ID from start_build.
+        pid: PID of the daemon, or None if it couldn't be found.
     """
     with _lock:
-        return list(_active_builds.values())
+        build = _build_logs.get(build_id)
+        if build is None or build.daemon_pid == pid:
+            return
+        build.daemon_pid = pid
+    _emit_builds_update()
+
+
+def get_builds() -> list[dict[str, Any]]:
+    """Get the running and the recently finished builds, newest first."""
+    with _lock:
+        return [build.to_dict() for build in reversed(_build_logs.values())]
+
+
+def get_build(build_id: str) -> dict[str, Any] | None:
+    """Get one build, or None if it is unknown or no longer kept."""
+    with _lock:
+        build = _build_logs.get(build_id)
+        return build.to_dict() if build else None
+
+
+def get_active_builds() -> list[dict[str, Any]]:
+    """Get the builds that are running, newest first."""
+    return [build for build in get_builds() if build["status"] == "running"]
 
 
 def find_build_log(
@@ -117,8 +176,8 @@ def find_build_log(
         log = _build_logs.get(build_id) if build_id else None
         if log is None:
             return None
-        numbered = list(enumerate(log.lines, log.first_line))
-        details = BuildLog(log.build_id, log.task, log.running, log.total_lines)
+        numbered = [(n, entry.message) for n, entry in enumerate(log.lines, log.first_line)]
+        details = replace(log, lines=deque())
 
     if start_line is not None:
         numbered = [(number, line) for number, line in numbered if number >= start_line]
@@ -147,27 +206,16 @@ def add_log(message: str, level: str = "INFO", build_id: str | None = None) -> N
         level: Log level (INFO, ERROR, WARN, DEBUG).
         build_id: Build that printed the message.
     """
-    if build_id:
-        with _lock:
-            if log := _build_logs.get(build_id):
-                log.total_lines += 1
-                log.lines.append(message)
-
-    if not message.strip():
-        return
-
     global _log_counter
     with _lock:
         _log_counter += 1
-        _logs.append(
-            {
-                "id": _log_counter,
-                "timestamp": datetime.now().isoformat(),
-                "level": level,
-                "message": message,
-                "build_id": build_id,
-            }
-        )
+        entry = LogEntry(_log_counter, time.time(), level, message, build_id)
+        if build_id and (build := _build_logs.get(build_id)):
+            build.total_lines += 1
+            build.lines.append(entry)
+        if not message.strip():
+            return
+        _logs.append(entry)
 
     # Let open log pages know, in batches
     try:
@@ -177,25 +225,33 @@ def add_log(message: str, level: str = "INFO", build_id: str | None = None) -> N
         pass  # Ignore if socketio not available
 
 
-def get_logs(limit: int = 500, after_id: int = 0) -> list[dict[str, Any]]:
-    """Get recent logs.
+def get_logs(
+    limit: int = 500, after_id: int = 0, build_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Get recent logs, without blank lines.
 
     Args:
         limit: Maximum number of log entries to return.
         after_id: Return only entries newer than the one with this ID.
+        build_id: Return only the output of this build. Without it, builds are mixed.
 
     Returns:
         List of log entry dictionaries.
     """
     with _lock:
-        logs = list(_logs)
-    if after_id:
-        logs = [entry for entry in logs if entry["id"] > after_id]
-    return logs[-limit:] if len(logs) > limit else logs
+        if build_id is None:
+            source = _logs
+        elif build := _build_logs.get(build_id):
+            source = build.lines
+        else:
+            return []
+        new = list(takewhile(lambda entry: entry.id > after_id, reversed(source)))
+    new = [entry for entry in new if entry.message.strip()]
+    return [entry.to_dict() for entry in reversed(new[:limit])]
 
 
 def clear_logs() -> None:
-    """Clear all logs."""
+    """Clear the logs of all builds together. Each build keeps its own output."""
     with _lock:
         _logs.clear()
 

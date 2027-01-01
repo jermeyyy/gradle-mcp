@@ -166,7 +166,7 @@ async def test_output_is_short_but_the_full_log_can_be_read(project: Path):
         assert await read(start_line=1500, max_lines=2) == ["1500: line 1500", "1501: line 1501"]
         assert await read(contains="LINE 2999") == ["2999: line 2999"]
         assert await read(max_lines=1) == ["3000: line 3000"]
-        with pytest.raises(ToolError, match="Only the last 10 builds"):
+        with pytest.raises(ToolError, match="Only the last 20 builds"):
             await read(build_id="build_0")
 
 
@@ -360,3 +360,35 @@ def test_feedback_is_saved_when_enabled(tmp_path: Path):
     env = {**os.environ, "GRADLE_MCP_FEEDBACK_FILE": str(feedback)}
     subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=30)
     assert json.loads(feedback.read_text())["task"] == "t"
+
+
+async def test_finished_builds_keep_their_result_and_duration(project: Path):
+    wrapper = gradle_module.GradleWrapper(str(project))
+    results = [
+        await wrapper.run_task("one"),
+        await wrapper.run_task("broken"),
+        await wrapper.run_task("slow", timeout=1),
+    ]
+    stopped = asyncio.create_task(wrapper.run_task("slow"))
+    await _wait_until(gradle_module.running_builds)
+    await gradle_module.cancel_build(gradle_module.running_builds()[0])
+    results.append(await stopped)
+
+    builds = [log_store.get_build(result["build_id"]) for result in results]
+    assert [build["status"] for build in builds] == [
+        "succeeded",
+        "failed",
+        "timed_out",
+        "cancelled",
+    ]
+    assert [build["task"] for build in builds] == ["one", "broken", "slow", "slow"]
+    assert builds[0]["duration"] >= 0.5
+    assert builds[2]["duration"] >= 1
+
+    call = asyncio.create_task(wrapper.run_task("slow"))
+    await _wait_until(gradle_module.running_builds)
+    build_id = gradle_module.running_builds()[0]
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert log_store.get_build(build_id)["status"] == "cancelled"
