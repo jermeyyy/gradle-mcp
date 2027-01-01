@@ -677,6 +677,8 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
+    { name = "types-defusedxml" },
+    { name = "types-flask-socketio" },
 ]
 
 [package.dev-dependencies]
@@ -696,6 +698,8 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.1.0" },
+    { name = "types-defusedxml", marker = "extra == 'dev'" },
+    { name = "types-flask-socketio", marker = "extra == 'dev'" },
 ]
 provides-extras = ["dev"]
 
@@ -1789,6 +1793,27 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f3/46/5ead6e38b6db53bc6624babc33d599a1823e2f8176bc65bac179a91d0130/typer-0.34.0.tar.gz", hash = "sha256:61cb083a192423e053bdf341f0d52b65112bf057681fffec5874fc4a301d19b9", size = 218644, upload-time = "2026-12-30T18:08:26.943Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f9/aa/b6e0a8ca043ccafae2ec246d2dcc792c841ebfd3d724ce405cce590f232e/typer-0.34.0-py3-none-any.whl", hash = "sha256:68f2838437a9b34d51124d1959c34980bb04f7bd572741a870f400cf57437188", size = 126141, upload-time = "2026-12-30T18:08:25.691Z" },
+]
+
+[[package]]
+name = "types-defusedxml"
+version = "0.7.0.20261226"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f7/70/dea86568d791e79932e42799539a154dfc8863b186c9d76146c5943696a8/types_defusedxml-0.7.0.20261226.tar.gz", hash = "sha256:c383af62864f9d1e54855cf7ed6257df639d756e00e3732202ea492e505cec5a", size = 11006, upload-time = "2026-12-26T07:56:23.468Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b2/63/a3c3533f664aa1440a6a68fa844b8026948f4719ee395476dd040db2cf39/types_defusedxml-0.7.0.20261226-py3-none-any.whl", hash = "sha256:c08b7a1da8ba7ad404b78dfbd70a13cf110d8a28341f03423573d61d238bff43", size = 13583, upload-time = "2026-12-26T07:56:22.743Z" },
+]
+
+[[package]]
+name = "types-flask-socketio"
+version = "5.7.0.20261230"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "flask" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/85/d5/9e21ac5b86ec94603687e02045aa365d3f5b3b9c28963246f718f8434199/types_flask_socketio-5.7.0.20261230.tar.gz", hash = "sha256:2070e773e6a7c12c3f48b71b5d4a20279a52001764ecc0223d63607161764f27", size = 10767, upload-time = "2026-12-30T08:46:16.345Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/22/f5/c2352ed578201a068641e5bc584721b65d1fae76a663bd2fed4acf300783/types_flask_socketio-5.7.0.20261230-py3-none-any.whl", hash = "sha256:11ebf6f2539b97b9f370b8f0e293184ea425e90a51174c619143764d8206acd6", size = 10781, upload-time = "2026-12-30T08:46:15.464Z" },
 ]
 
 [[package]]

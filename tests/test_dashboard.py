@@ -1,23 +1,25 @@
 """Tests for the Gradle MCP dashboard."""
 
 import os
-import pytest
 import re
 import socket
 import subprocess
 import time
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import AsyncMock
+
+import pytest
 
 from gradle_mcp.dashboard import (
     DaemonInfo,
     DaemonMonitor,
     DaemonSession,
     DashboardServer,
+    daemon_monitor,
     log_store,
 )
-from gradle_mcp.dashboard import app as dashboard_app, daemon_monitor
+from gradle_mcp.dashboard import app as dashboard_app
 from gradle_mcp.dashboard.app import LOG_BATCH_SECONDS, create_app, find_available_port
 
 
@@ -240,7 +242,7 @@ class TestFlaskApp:
         """Test that /api/sessions returns active sessions."""
         monitor = DaemonMonitor(Path("."))
         monitor.start_session("12345", "build")
-        
+
         app, _ = create_app(monitor)
         with app.test_client() as client:
             response = client.get("/api/sessions")
@@ -369,11 +371,11 @@ class TestFlaskApp:
 
     def test_api_daemon_details_success(self):
         """Test getting daemon details for an existing daemon."""
-        from unittest.mock import patch, MagicMock
         from datetime import datetime
-        
+        from unittest.mock import MagicMock, patch
+
         monitor = DaemonMonitor(Path("."))
-        
+
         # Create a mock daemon
         mock_daemon = DaemonInfo(
             pid="12345",
@@ -381,7 +383,7 @@ class TestFlaskApp:
             gradle_version="8.5",
             last_activity=datetime.now(),
         )
-        
+
         # Mock the get_daemons method to return our mock daemon
         with patch.object(monitor, 'get_daemons', return_value=[mock_daemon]):
             # Also mock the GradleWrapper.get_daemon_specific_config method
@@ -395,28 +397,28 @@ class TestFlaskApp:
                 "distribution_url": "https://services.gradle.org/distributions/gradle-8.5-bin.zip",
                 "gradle_version": "8.5",
             }
-            
+
             with patch('gradle_mcp.gradle.GradleWrapper') as MockWrapper:
                 mock_wrapper_instance = MagicMock()
                 mock_wrapper_instance.get_daemon_specific_config.return_value = mock_config
                 MockWrapper.return_value = mock_wrapper_instance
-                
+
                 app, _ = create_app(monitor)
                 with app.test_client() as client:
                     response = client.get("/api/daemons/12345/details")
                     assert response.status_code == 200
                     data = response.get_json()
-                    
+
                     # Verify response structure
                     assert "daemon" in data
                     assert "config" in data
                     assert "active_builds" in data
-                    
+
                     # Verify daemon info
                     assert data["daemon"]["pid"] == "12345"
                     assert data["daemon"]["status"] == "IDLE"
                     assert data["daemon"]["gradle_version"] == "8.5"
-                    
+
                     # Verify config
                     assert "runtime_jvm_args" in data["config"]
 

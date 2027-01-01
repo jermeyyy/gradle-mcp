@@ -41,10 +41,10 @@ _build_logs: OrderedDict[str, BuildLog] = OrderedDict()
 
 def start_build(task: str) -> str:
     """Mark a build as started.
-    
+
     Args:
         task: The task(s) being run.
-        
+
     Returns:
         Build ID for tracking.
     """
@@ -61,7 +61,7 @@ def start_build(task: str) -> str:
         for old_id in list(_build_logs)[:-MAX_KEPT_BUILDS]:
             if not _build_logs[old_id].running:
                 del _build_logs[old_id]
-    
+
     # Notify dashboard
     _emit_builds_update()
     return build_id
@@ -69,7 +69,7 @@ def start_build(task: str) -> str:
 
 def end_build(build_id: str) -> None:
     """Mark a build as completed.
-    
+
     Args:
         build_id: The build ID from start_build.
     """
@@ -78,14 +78,14 @@ def end_build(build_id: str) -> None:
             del _active_builds[build_id]
         if build_id in _build_logs:
             _build_logs[build_id].running = False
-    
+
     # Notify dashboard
     _emit_builds_update()
 
 
 def get_active_builds() -> list[dict[str, Any]]:
     """Get list of active builds.
-    
+
     Returns:
         List of active build dictionaries.
     """
@@ -141,7 +141,7 @@ def _emit_builds_update() -> None:
 
 def add_log(message: str, level: str = "INFO", build_id: str | None = None) -> None:
     """Add a log entry.
-    
+
     Args:
         message: Log message.
         level: Log level (INFO, ERROR, WARN, DEBUG).
@@ -155,7 +155,7 @@ def add_log(message: str, level: str = "INFO", build_id: str | None = None) -> N
 
     if not message.strip():
         return
-    
+
     global _log_counter
     with _lock:
         _log_counter += 1
@@ -168,7 +168,7 @@ def add_log(message: str, level: str = "INFO", build_id: str | None = None) -> N
                 "build_id": build_id,
             }
         )
-    
+
     # Let open log pages know, in batches
     try:
         from .app import schedule_log_batch
@@ -179,11 +179,11 @@ def add_log(message: str, level: str = "INFO", build_id: str | None = None) -> N
 
 def get_logs(limit: int = 500, after_id: int = 0) -> list[dict[str, Any]]:
     """Get recent logs.
-    
+
     Args:
         limit: Maximum number of log entries to return.
         after_id: Return only entries newer than the one with this ID.
-        
+
     Returns:
         List of log entry dictionaries.
     """

@@ -10,9 +10,10 @@ import subprocess
 import sys
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import anyio
@@ -37,12 +38,15 @@ from gradle_mcp.safety import (
 
 if TYPE_CHECKING:
     from fastmcp import Context
+
     from gradle_mcp.dashboard.daemon_monitor import DaemonMonitor
 
 # Import log_store at runtime (not just type checking) for actual logging
+_log_store: ModuleType | None
+_emit_daemons_changed: Callable[[], None] | None
 try:
-    from gradle_mcp.dashboard import log_store as _log_store
     from gradle_mcp.dashboard import emit_daemons_changed as _emit_daemons_changed
+    from gradle_mcp.dashboard import log_store as _log_store
 except ImportError:
     _log_store = None
     _emit_daemons_changed = None
@@ -325,7 +329,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
         Log level: 'ERROR', 'WARN', 'INFO', or 'DEBUG'.
     """
     msg_stripped = message.strip()
-    
+
     # Empty lines are just INFO
     if not msg_stripped:
         return "INFO"
@@ -339,7 +343,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
     # Gradle failure sections
     if msg_stripped.startswith("FAILURE:") or msg_stripped.startswith("* What went wrong:"):
         return "ERROR"
-    
+
     # Build result lines
     if "BUILD FAILED" in msg_stripped:
         return "ERROR"
@@ -349,7 +353,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
     # Compilation/execution errors (e.g., "e: file.kt:10:5 error message")
     if msg_stripped.startswith("e:") or msg_stripped.startswith("E:"):
         return "ERROR"
-    
+
     # Warnings (e.g., "w: file.kt:10:5 warning message")
     if msg_stripped.startswith("w:") or msg_stripped.startswith("W:"):
         return "WARN"
@@ -358,7 +362,7 @@ def _classify_gradle_log_level(message: str, is_stderr: bool = False) -> str:
     msg_lower = msg_stripped.lower()
     if "deprecated" in msg_lower or "deprecation" in msg_lower:
         return "WARN"
-    
+
     # Explicit error/warning markers from various tools
     if ": error:" in msg_lower or ": error " in msg_lower:
         return "ERROR"
@@ -896,8 +900,8 @@ class GradleWrapper:
         task_cmd = "tasks" if is_root else f"{project}:tasks"
         output = await self._query([task_cmd, "--all"])
 
-        # Use dict to group tasks by group name, preserving order
-        groups: dict[str, list[TaskWithDescription] | list[str]] = {}
+        # Use dict to group tasks (name and description) by group name, preserving order
+        groups: dict[str, list[tuple[str, str]]] = {}
         in_task_section = False
         current_group: str | None = None
 
@@ -933,22 +937,21 @@ class GradleWrapper:
                 # Task lines format: "taskName - description", or only the name. The root project's
                 # list also names every subproject's tasks (app:build), which are left out.
                 if task_match := re.match(r"^([^\s:]+)(?:\s+-\s+(.+))?$", line_stripped):
-                    task_name = task_match.group(1)
-                    if include_descriptions:
-                        groups[current_group].append(
-                            TaskWithDescription(name=task_name, description=task_match.group(2) or "")
-                        )
-                    else:
-                        groups[current_group].append(task_name)
+                    groups[current_group].append((task_match.group(1), task_match.group(2) or ""))
 
         # Convert to list of GroupedTasks, optionally filtering by group name
         result = []
+        tasks: list[TaskWithDescription] | list[str]
         for group_name, task_list in groups.items():
             # Filter by group if specified (case-insensitive)
             if group is not None and group_name.lower() != group.lower():
                 continue
             if task_list:
-                result.append(GroupedTasks(group=group_name, tasks=task_list))
+                if include_descriptions:
+                    tasks = [TaskWithDescription(name=n, description=d) for n, d in task_list]
+                else:
+                    tasks = [n for n, _ in task_list]
+                result.append(GroupedTasks(group=group_name, tasks=tasks))
 
         return result
 
@@ -1370,7 +1373,7 @@ class GradleWrapper:
                 pass
         elif platform.system() == "Linux":
             try:
-                with open(f"/proc/{pid}/cmdline", "r") as f:
+                with open(f"/proc/{pid}/cmdline") as f:
                     cmdline = f.read()
                     jvm_args = self._parse_jvm_args(cmdline)
             except (FileNotFoundError, PermissionError, OSError):
